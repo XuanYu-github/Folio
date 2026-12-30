@@ -3,16 +3,14 @@ import {
   FilePlus,
   FolderOpen,
   Link2,
-  Lock,
-  Moon,
   PanelLeft,
   Settings,
-  Sun,
-  Unlock,
   Wind,
 } from 'lucide-react';
 import type {
+  DocumentOutlineItem,
   PaneNode,
+  PdfAnnotation,
   SidebarTab,
   SplitDirection,
   TabViewSnapshot,
@@ -21,11 +19,10 @@ import type {
 } from './types';
 import { fileService, type OpenedFileResult } from './services/fileService';
 import { pdfEngine } from './services/pdfEngine';
+import { documentEngine } from './services/documentEngine';
 import {
   SAMPLE_MARKDOWN_CONTENT,
   SAMPLE_MARKDOWN_TITLE,
-  SECONDARY_NOTE_CONTENT,
-  SECONDARY_NOTE_TITLE,
 } from './data/sampleDocs';
 import {
   closeTabInPane,
@@ -80,11 +77,16 @@ function loadInitialSettings(): WorkbenchSettings {
   };
 }
 
-function formatTimeoutLabel(ms: number): string {
-  if (ms <= 0) return '休眠已关闭';
-  if (ms < 60_000) return `${Math.round(ms / 1000)} 秒`;
-  return `${Math.round(ms / 60_000)} 分钟`;
-}
+const SAMPLE_CSV_CONTENT = [
+  '文档格式,解析引擎,渲染模式,平均首屏耗时(ms),典型内存占用(MB)',
+  'PDF,pdfjs-dist / MuPDF,视口 ±2 页虚拟化 Canvas,48,32',
+  'Markdown,Live Preview,单栏实时排版 + KaTeX,12,8',
+  'EPUB,JSZip + OPF/NCX,章节分节流式排版,26,14',
+  'FB2 / TXT,XML / 章节分割器,流式阅读视图,9,5',
+  'DOCX,Mammoth.js,安全净化文档流,34,18',
+  'PPTX,OpenXML 幻灯片解析,16:9 卡片与演讲备注,29,15',
+  'CSV / TSV,PapaParse,实时筛选与多列排序,7,4',
+].join('\n');
 
 export default function App() {
   const [settings, setSettings] = useState<WorkbenchSettings>(loadInitialSettings);
@@ -106,6 +108,28 @@ export default function App() {
         updatedAt: now,
         isSample: true,
         revision: 0,
+        annotations: [
+          {
+            id: 'ann-init-hl-1',
+            kind: 'highlight',
+            pageNumber: 1,
+            color: '#E5A00D',
+            rects: [{ x: 0.08, y: 0.145, width: 0.61, height: 0.036 }],
+            quotedText: 'Folio Architecture Specification',
+            createdAt: now - 12000,
+          },
+          {
+            id: 'ann-init-note-1',
+            kind: 'note',
+            pageNumber: 1,
+            color: '#E5A00D',
+            x: 0.86,
+            y: 0.17,
+            content:
+              '支持画笔、高亮、直线、箭头、矩形、椭圆、文字与评注；批注可一键导出为 Markdown 笔记，导出 PDF 时自动写入。',
+            createdAt: now - 10000,
+          },
+        ],
       },
       'sample-md': {
         id: 'sample-md',
@@ -117,13 +141,31 @@ export default function App() {
         isSample: true,
         revision: 0,
       },
-      'sample-md-2': {
-        id: 'sample-md-2',
-        name: SECONDARY_NOTE_TITLE,
-        kind: 'markdown',
-        markdownContent: SECONDARY_NOTE_CONTENT,
+      'sample-csv': {
+        id: 'sample-csv',
+        name: '渲染性能基准.csv',
+        kind: 'csv',
+        textContent: SAMPLE_CSV_CONTENT,
         isDirty: false,
         updatedAt: now - 5000,
+        isSample: true,
+        revision: 0,
+      },
+      'sample-epub': {
+        id: 'sample-epub',
+        name: '极简数字阅读指南.epub',
+        kind: 'epub',
+        isDirty: false,
+        updatedAt: now - 8000,
+        isSample: true,
+        revision: 0,
+      },
+      'sample-pptx': {
+        id: 'sample-pptx',
+        name: 'Folio_架构演示.pptx',
+        kind: 'pptx',
+        isDirty: false,
+        updatedAt: now - 10000,
         isSample: true,
         revision: 0,
       },
@@ -146,12 +188,12 @@ export default function App() {
       now,
       'tab-init-md'
     );
-    const mdTab2 = createWorkspaceTab(
-      'sample-md-2',
-      SECONDARY_NOTE_TITLE,
-      'markdown',
+    const csvTab = createWorkspaceTab(
+      'sample-csv',
+      '渲染性能基准.csv',
+      'csv',
       now - 5000,
-      'tab-init-md-2'
+      'tab-init-csv'
     );
 
     return {
@@ -160,7 +202,7 @@ export default function App() {
       direction: 'horizontal',
       ratio: 0.5,
       first: createLeafPane([pdfTab], pdfTab.id, 'pane-left'),
-      second: createLeafPane([mdTab, mdTab2], mdTab.id, 'pane-right'),
+      second: createLeafPane([mdTab, csvTab], mdTab.id, 'pane-right'),
     };
   });
 
@@ -180,6 +222,14 @@ export default function App() {
     page: number;
     seq: number;
   } | null>(null);
+  const [documentSectionRequest, setDocumentSectionRequest] = useState<{
+    fileId: string;
+    targetIndex: number;
+    seq: number;
+  } | null>(null);
+  const [docOutlinesByFileId, setDocOutlinesByFileId] = useState<
+    Record<string, DocumentOutlineItem[]>
+  >({});
 
   const toastTimerRef = useRef<number | null>(null);
   const seqRef = useRef(1);
@@ -209,29 +259,29 @@ export default function App() {
     }
   }, [settings]);
 
-  // Generate built-in 6-page sample PDF once via decoupled IPdfEngine
+  // Generate built-in sample PDF, EPUB, and PPTX archives via decoupled engines
   useEffect(() => {
     let cancelled = false;
-    pdfEngine
-      .generateSamplePdf()
-      .then((bytes) => {
-        if (cancelled) return;
-        setFilesById((prev) => {
-          const sample = prev['sample-pdf'];
-          if (!sample || sample.pdfBytes) return prev;
-          return {
-            ...prev,
-            'sample-pdf': {
-              ...sample,
-              pdfBytes: bytes,
-              pdfPageCount: 6,
-            },
-          };
-        });
-      })
-      .catch(() => {
-        // Ignore initialization error
+    Promise.all([
+      pdfEngine.generateSamplePdf().catch(() => null),
+      documentEngine.generateSampleEpub().catch(() => null),
+      documentEngine.generateSamplePptx().catch(() => null),
+    ]).then(([pdfBytes, epubBytes, pptxBytes]) => {
+      if (cancelled) return;
+      setFilesById((prev) => {
+        const next = { ...prev };
+        if (pdfBytes && next['sample-pdf'] && !next['sample-pdf'].pdfBytes) {
+          next['sample-pdf'] = { ...next['sample-pdf'], pdfBytes, pdfPageCount: 6 };
+        }
+        if (epubBytes && next['sample-epub'] && !next['sample-epub'].rawBytes) {
+          next['sample-epub'] = { ...next['sample-epub'], rawBytes: epubBytes };
+        }
+        if (pptxBytes && next['sample-pptx'] && !next['sample-pptx'].rawBytes) {
+          next['sample-pptx'] = { ...next['sample-pptx'], rawBytes: pptxBytes };
+        }
+        return next;
       });
+    });
     return () => {
       cancelled = true;
     };
@@ -277,6 +327,8 @@ export default function App() {
         kind: item.kind,
         markdownContent: item.markdownContent,
         pdfBytes: item.pdfBytes,
+        rawBytes: item.rawBytes,
+        textContent: item.textContent,
         fileHandle: item.fileHandle,
         nativePath: item.nativePath,
         isDirty: false,
@@ -310,7 +362,7 @@ export default function App() {
 
   const handleOpenLocalFiles = useCallback(
     async (targetPaneId = activePaneId) => {
-      const opened = await fileService.openFiles(['pdf', 'markdown']);
+      const opened = await fileService.openFiles();
       if (opened.length > 0) {
         ingestOpenedFiles(opened, targetPaneId);
       }
@@ -456,7 +508,11 @@ export default function App() {
           );
         }
       } else if (file.pdfBytes) {
-        const res = await fileService.savePdf(file.name, file.pdfBytes, file.fileHandle);
+        const bytesToSave =
+          file.annotations && file.annotations.length > 0
+            ? await pdfEngine.bakeAnnotationsIntoPdf(file.pdfBytes, file.annotations)
+            : file.pdfBytes;
+        const res = await fileService.savePdf(file.name, bytesToSave, file.fileHandle);
         if (res.saved) {
           setFilesById((prev) => ({
             ...prev,
@@ -471,8 +527,8 @@ export default function App() {
           setPaneTree((prev) => updateTabTitlesForFile(prev, fileId, res.fileName));
           notify(
             res.method === 'fs-access'
-              ? `已保存 PDF 至 ${res.fileName}`
-              : `已导出 PDF：${res.fileName}`
+              ? `已保存 PDF（含批注）至 ${res.fileName}`
+              : `已导出 PDF（含批注）：${res.fileName}`
           );
         }
       }
@@ -512,11 +568,70 @@ export default function App() {
     []
   );
 
+  const handleUpdateAnnotations = useCallback(
+    (fileId: string, annotations: PdfAnnotation[]) => {
+      setFilesById((prev) => {
+        const existing = prev[fileId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [fileId]: {
+            ...existing,
+            annotations,
+            isDirty: true,
+            updatedAt: Date.now(),
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const handleExportAnnotationsNote = useCallback(
+    (title: string, markdown: string) => {
+      const newFile: WorkspaceFile = {
+        id: createRuntimeId('file'),
+        name: title,
+        kind: 'markdown',
+        markdownContent: markdown,
+        isDirty: true,
+        updatedAt: Date.now(),
+        revision: 0,
+      };
+      setFilesById((prev) => ({ ...prev, [newFile.id]: newFile }));
+      setPaneTree((prev) => openFileInPane(prev, activePaneId, newFile, Date.now()).root);
+      notify(`已在当前聚焦窗格导出批注笔记：${title}`);
+    },
+    [activePaneId, notify]
+  );
+
   const handleOpenExtractedPdf = useCallback(
     (name: string, bytes: Uint8Array) => {
       ingestOpenedFiles([{ name, kind: 'pdf', pdfBytes: bytes }], activePaneId);
     },
     [activePaneId, ingestOpenedFiles]
+  );
+
+  const handleOutlineReady = useCallback(
+    (fileId: string, outline: DocumentOutlineItem[]) => {
+      setDocOutlinesByFileId((prev) => {
+        const existing = prev[fileId];
+        if (
+          existing &&
+          existing.length === outline.length &&
+          existing.every(
+            (item, i) =>
+              item.id === outline[i].id &&
+              item.title === outline[i].title &&
+              item.targetIndex === outline[i].targetIndex
+          )
+        ) {
+          return prev;
+        }
+        return { ...prev, [fileId]: outline };
+      });
+    },
+    []
   );
 
   const handleForceReleaseMemory = useCallback(() => {
@@ -606,7 +721,7 @@ export default function App() {
     if (opened.length > 0) {
       ingestOpenedFiles(opened, activePaneId);
     } else {
-      notify('仅支持打开本地 .pdf 或 .md / .markdown 文件');
+      notify('支持打开 .pdf / .md / .epub / .fb2 / .txt / .docx / .pptx / .csv / .tsv 文件');
     }
   };
 
@@ -619,14 +734,14 @@ export default function App() {
     >
       {/* Compact Top Workbench Header */}
       <header className="h-11 px-3 flex items-center justify-between gap-4 border-b border-[#E5E3DC] dark:border-[#242731] bg-[#FAF9F6] dark:bg-[#16181D] shrink-0">
-        {/* Left: Sidebar toggle + Minimalist Brand */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        {/* Top-Left: Sidebar toggle + Brand + Open File + New Note */}
+        <div className="flex items-center gap-2 min-w-0">
           <button
             type="button"
             onClick={() => setSidebarOpen((v) => !v)}
             aria-label={sidebarOpen ? '折叠侧边栏' : '展开侧边栏'}
             title={sidebarOpen ? '折叠侧边栏' : '展开侧边栏'}
-            className={`p-1.5 rounded transition-colors ${
+            className={`p-1.5 rounded transition-colors shrink-0 ${
               sidebarOpen
                 ? 'bg-[#EAE7DF] dark:bg-[#232631] text-[#1C1B18] dark:text-white'
                 : 'text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EAE7DF] dark:hover:bg-[#232631]'
@@ -637,10 +752,12 @@ export default function App() {
           <span className="text-[15px] font-semibold tracking-tight text-[#141311] dark:text-white whitespace-nowrap shrink-0">
             Folio
           </span>
-        </div>
 
-        {/* Center: Core File & Peer Pane Controls */}
-        <div className="flex items-center gap-1.5 overflow-x-auto">
+          <span
+            className="mx-1 h-4 w-px bg-[#E2DFD7] dark:bg-[#2A2D38] shrink-0"
+            aria-hidden="true"
+          />
+
           <button
             type="button"
             onClick={() => handleOpenLocalFiles(activePaneId)}
@@ -658,75 +775,19 @@ export default function App() {
             <FilePlus className="w-3.5 h-3.5" />
             <span>新建笔记</span>
           </button>
-
-          <span className="mx-1 h-4 w-px bg-[#E2DFD7] dark:bg-[#2A2D38] shrink-0" aria-hidden="true" />
-
-          <button
-            type="button"
-            aria-pressed={settings.lockPaneOrder}
-            onClick={() =>
-              updateSettings({ lockPaneOrder: !settings.lockPaneOrder })
-            }
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              settings.lockPaneOrder
-                ? 'bg-[#3B5BDB]/12 text-[#3B5BDB] dark:bg-[#6C8CFF]/18 dark:text-[#8DA8FF]'
-                : 'text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECEAE2] dark:hover:bg-[#232631]'
-            }`}
-            title="锁定当前窗格顺序，防止意外拆分或合并"
-          >
-            {settings.lockPaneOrder ? (
-              <Lock className="w-3.5 h-3.5" />
-            ) : (
-              <Unlock className="w-3.5 h-3.5" />
-            )}
-            <span>锁定窗格顺序</span>
-          </button>
-
-          <button
-            type="button"
-            aria-pressed={settings.syncScroll}
-            onClick={() => updateSettings({ syncScroll: !settings.syncScroll })}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-              settings.syncScroll
-                ? 'bg-[#3B5BDB]/12 text-[#3B5BDB] dark:bg-[#6C8CFF]/18 dark:text-[#8DA8FF]'
-                : 'text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECEAE2] dark:hover:bg-[#232631]'
-            }`}
-            title="开启/关闭双窗格按比例同步滚动"
-          >
-            <Link2 className="w-3.5 h-3.5" />
-            <span>双窗格同步滚动</span>
-          </button>
         </div>
 
-        {/* Right: Settings & Light/Dark Theme Toggle */}
+        {/* Top-Right: Settings (Theme, Hibernation, Lock Pane Order live inside) */}
         <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
             aria-label="工作台设置"
-            title="休眠时间与工作台设置"
+            title="外观主题、休眠时间与窗格设置"
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECEAE2] dark:hover:bg-[#232631] transition-colors whitespace-nowrap"
           >
             <Settings className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">设置</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() =>
-              updateSettings({
-                theme: settings.theme === 'light' ? 'dark' : 'light',
-              })
-            }
-            aria-label={settings.theme === 'light' ? '切换到深色主题' : '切换到浅色主题'}
-            title={settings.theme === 'light' ? '切换深色主题' : '切换浅色主题'}
-            className="p-1.5 rounded-md text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECEAE2] dark:hover:bg-[#232631] transition-colors"
-          >
-            {settings.theme === 'light' ? (
-              <Moon className="w-4 h-4" />
-            ) : (
-              <Sun className="w-4 h-4" />
-            )}
           </button>
         </div>
       </header>
@@ -739,12 +800,15 @@ export default function App() {
           onChangeTab={setSidebarTab}
           files={allFiles}
           activeFileId={focusedActiveFile?.id ?? null}
+          focusedFile={focusedActiveFile}
+          focusedDocOutline={
+            focusedActiveFile ? docOutlinesByFileId[focusedActiveFile.id] ?? [] : []
+          }
+          activeMarkdownFile={activeMarkdownFile}
           activeMarkdownHeadings={activeMarkdownHeadings}
           activePdfFile={activePdfContext.file}
           activePdfPage={activePdfContext.page}
           onSelectFile={handleSelectSidebarFile}
-          onOpenLocalFiles={() => handleOpenLocalFiles(activePaneId)}
-          onCreateNewMarkdown={() => handleCreateNewMarkdown(activePaneId)}
           onSelectHeading={(headingId) => {
             if (!activeMarkdownFile) return;
             seqRef.current += 1;
@@ -763,6 +827,14 @@ export default function App() {
               seq: seqRef.current,
             });
           }}
+          onSelectDocumentSection={(fileId, targetIndex) => {
+            seqRef.current += 1;
+            setDocumentSectionRequest({
+              fileId,
+              targetIndex,
+              seq: seqRef.current,
+            });
+          }}
         />
 
         <main className="flex-1 min-w-0 min-h-0 overflow-hidden">
@@ -774,6 +846,7 @@ export default function App() {
             syncScrollState={syncScrollState}
             headingScrollRequest={headingScrollRequest}
             pdfJumpRequest={pdfJumpRequest}
+            documentSectionRequest={documentSectionRequest}
             onFocusPane={setActivePaneId}
             onSelectTab={handleSelectTab}
             onCloseTab={handleCloseTab}
@@ -786,7 +859,10 @@ export default function App() {
             onSaveFile={handleSaveFile}
             onPdfLoaded={handlePdfLoaded}
             onApplyEditedPdf={handleApplyEditedPdf}
+            onUpdateAnnotations={handleUpdateAnnotations}
+            onExportAnnotationsNote={handleExportAnnotationsNote}
             onOpenExtractedPdf={handleOpenExtractedPdf}
+            onOutlineReady={handleOutlineReady}
             onOpenLocalFilesInPane={handleOpenLocalFiles}
             onCreateNewMarkdownInPane={handleCreateNewMarkdown}
             onNotify={notify}
@@ -799,17 +875,17 @@ export default function App() {
             <div className="text-center space-y-1.5">
               <FolderOpen className="w-6 h-6 mx-auto text-[#3B5BDB] dark:text-[#7C9BFF]" />
               <p className="text-sm font-semibold text-[#1C1B18] dark:text-white">
-                松开鼠标打开本地 PDF / Markdown 文件
+                松开鼠标打开本地文档
               </p>
               <p className="text-xs text-[#6E6B63] dark:text-[#8E95A5]">
-                将严格在当前聚焦窗格中打开，不会改变现有左右分屏顺序
+                支持 PDF、Markdown、EPUB、FB2、TXT、DOCX、PPTX、CSV，并在当前聚焦窗格打开
               </p>
             </div>
           </div>
         )}
       </div>
 
-      {/* Minimalist Bottom Status Bar (Open tabs, Hibernated tabs, Release Background Memory) */}
+      {/* Minimalist Bottom Status Bar */}
       <footer className="h-7 px-3 flex items-center justify-between gap-4 border-t border-[#E5E3DC] dark:border-[#242731] bg-[#F5F4EF] dark:bg-[#16181D] text-[11.5px] text-[#66635B] dark:text-[#8E95A5] shrink-0">
         <div className="flex items-center gap-2.5 font-mono tabular-nums min-w-0 truncate">
           <span data-testid="status-open-tabs">
@@ -819,15 +895,6 @@ export default function App() {
           <span data-testid="status-hibernated-tabs">
             已休眠标签 {memoryStats.hibernatedTabs}
           </span>
-          <span aria-hidden="true" className="hidden sm:inline">·</span>
-          <button
-            type="button"
-            onClick={() => setSettingsOpen(true)}
-            className="hidden sm:inline hover:text-[#1C1B18] dark:hover:text-white transition-colors"
-            title="点击修改后台休眠时间"
-          >
-            自动休眠：{formatTimeoutLabel(settings.hibernationTimeoutMs)}
-          </button>
           {toastMessage && (
             <>
               <span aria-hidden="true">·</span>
@@ -838,14 +905,36 @@ export default function App() {
           )}
         </div>
 
-        <button
-          type="button"
-          onClick={handleForceReleaseMemory}
-          className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-medium text-[#4A4842] dark:text-[#B4BAC8] hover:bg-[#E7E4DC] dark:hover:bg-[#232631] hover:text-[#1C1B18] dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
-        >
-          <Wind className="w-3 h-3" />
-          <span>立即释放后台内存</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            aria-pressed={settings.syncScroll}
+            onClick={() => updateSettings({ syncScroll: !settings.syncScroll })}
+            title="开启/关闭双窗格按比例同步滚动"
+            className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-medium transition-colors whitespace-nowrap shrink-0 ${
+              settings.syncScroll
+                ? 'bg-[#3B5BDB]/14 text-[#3B5BDB] dark:bg-[#6C8CFF]/20 dark:text-[#8DA8FF]'
+                : 'text-[#4A4842] dark:text-[#B4BAC8] hover:bg-[#E7E4DC] dark:hover:bg-[#232631] hover:text-[#1C1B18] dark:hover:text-white'
+            }`}
+          >
+            <Link2 className="w-3 h-3" />
+            <span>双窗格同步滚动</span>
+          </button>
+
+          <span
+            className="h-3.5 w-px bg-[#DFDDD5] dark:bg-[#292D3A] shrink-0"
+            aria-hidden="true"
+          />
+
+          <button
+            type="button"
+            onClick={handleForceReleaseMemory}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11.5px] font-medium text-[#4A4842] dark:text-[#B4BAC8] hover:bg-[#E7E4DC] dark:hover:bg-[#232631] hover:text-[#1C1B18] dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
+          >
+            <Wind className="w-3 h-3" />
+            <span>立即释放后台内存</span>
+          </button>
+        </div>
       </footer>
 
       {settingsOpen && (

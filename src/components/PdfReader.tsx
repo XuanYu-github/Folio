@@ -1,21 +1,65 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronLeft,
-  ChevronRight,
+  AlignLeft,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
+  Circle,
+  Columns2,
   Download,
+  Eraser,
+  FileOutput,
+  GripHorizontal,
+  GripVertical,
+  Hand,
+  Highlighter,
   LayoutGrid,
   Maximize2,
-  ZoomIn,
-  ZoomOut,
+  MessageSquarePlus,
+  MessageSquareText,
+  Minus,
+  MousePointer2,
+  MoveHorizontal,
+  PenLine,
+  Plus,
+  Redo2,
+  RotateCw,
+  Search,
+  Square,
+  StickyNote,
+  Trash2,
+  Underline,
+  Undo2,
+  Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
-import type { TabViewSnapshot, WorkspaceFile } from '../types';
+import type {
+  AnnotationDockPosition,
+  PdfAnnotation,
+  PdfAnnotationTool,
+  TabViewSnapshot,
+  WorkspaceFile,
+} from '../types';
 import {
   pdfEngine,
   type PdfDocumentMeta,
   type PdfPageDimensions,
   type PdfTextSpan,
 } from '../services/pdfEngine';
+import {
+  ANNOTATION_COLORS,
+  STROKE_WIDTH_PRESETS,
+  detectPaperSizeLabel,
+  exportAnnotationsToMarkdown,
+  formatFileSize,
+  normalizeClientRects,
+} from '../utils/pdfAnnotations';
+import { createRuntimeId } from '../utils/paneTree';
 import { PdfPageEditor } from './PdfPageEditor';
+import { PdfAnnotationLayer } from './PdfAnnotationLayer';
 
 interface PdfReaderProps {
   file: WorkspaceFile;
@@ -28,11 +72,40 @@ interface PdfReaderProps {
   onPdfLoaded: (fileId: string, pageCount: number) => void;
   onApplyEditedPdf: (fileId: string, nextBytes: Uint8Array, pageCount: number) => void;
   onOpenExtractedPdf: (name: string, bytes: Uint8Array) => void;
+  onUpdateAnnotations: (fileId: string, annotations: PdfAnnotation[]) => void;
+  onExportAnnotationsNote: (title: string, markdown: string) => void;
   onSavePdf: (fileId: string) => void;
   onNotify: (message: string) => void;
 }
 
 const VIRTUAL_BUFFER = 2; // Strictly render current page +/- 2 pages
+const DOCK_POS_STORAGE_KEY = 'folio-pdf-dock-pos';
+
+function loadInitialDockPosition(): AnnotationDockPosition {
+  try {
+    const raw = localStorage.getItem(DOCK_POS_STORAGE_KEY);
+    if (raw === 'top' || raw === 'bottom' || raw === 'left' || raw === 'right') {
+      return raw;
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+  return 'top';
+}
+
+interface TextSelectionBubble {
+  pageNumber: number;
+  left: number;
+  top: number;
+  quotedText: string;
+  rects: Array<{ x: number; y: number; width: number; height: number }>;
+}
+
+interface SearchHit {
+  pageNumber: number;
+  matchCount: number;
+  snippet: string;
+}
 
 export const PdfReader: React.FC<PdfReaderProps> = ({
   file,
@@ -45,30 +118,149 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   onPdfLoaded,
   onApplyEditedPdf,
   onOpenExtractedPdf,
+  onUpdateAnnotations,
+  onExportAnnotationsNote,
   onSavePdf,
   onNotify,
 }) => {
   const [meta, setMeta] = useState<PdfDocumentMeta | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(snapshot.page || 1);
-  const [pageInput, setPageInput] = useState<string>(String(snapshot.page || 1));
   const [zoom, setZoom] = useState<number>(snapshot.zoom || 1);
   const [containerWidth, setContainerWidth] = useState<number>(680);
+  const [containerHeight, setContainerHeight] = useState<number>(720);
 
+  // Floating 4-Edge Dockable Annotation Bar state
+  const [showAnnotationDock, setShowAnnotationDock] = useState<boolean>(true);
+  const [dockPosition, setDockPosition] = useState<AnnotationDockPosition>(loadInitialDockPosition);
+  const [draggingDockTarget, setDraggingDockTarget] = useState<AnnotationDockPosition | null>(null);
+  const [dockMenuOpen, setDockMenuOpen] = useState<boolean>(false);
+  const [tool, setTool] = useState<PdfAnnotationTool>('select');
+  const [activeColor, setActiveColor] = useState<string>(ANNOTATION_COLORS[0].hex);
+  const [strokeWidth, setStrokeWidth] = useState<number>(STROKE_WIDTH_PRESETS[1].value);
+  const [opacity, setOpacity] = useState<number>(1);
+  const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
+  const [showAnnotationsList, setShowAnnotationsList] = useState<boolean>(false);
+  const [selectionBubble, setSelectionBubble] = useState<TextSelectionBubble | null>(null);
+
+  // Undo / Redo stacks for PDF annotations
+  const [undoStack, setUndoStack] = useState<PdfAnnotation[][]>([]);
+  const [redoStack, setRedoStack] = useState<PdfAnnotation[][]>([]);
+
+  // Floating Bottom Control Dock state
+  const [bottomDockExpanded, setBottomDockExpanded] = useState<boolean>(true);
+  const [twoPageSpread, setTwoPageSpread] = useState<boolean>(false);
+  const [viewRotation, setViewRotation] = useState<number>(0);
+  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+
+  // In-PDF Full-Text Search state
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const [searchQuery, setSearchQuery] = useState<string>('');
+  const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+  const [activeHitIdx, setActiveHitIdx] = useState<number>(0);
+
+  // Hand-pan drag state
+  const panStateRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  }>({ active: false, startX: 0, startY: 0, scrollLeft: 0, scrollTop: 0 });
+  const [isPanning, setIsPanning] = useState<boolean>(false);
+
+  const annotations = file.annotations ?? [];
+
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
   const suppressSyncRef = useRef(false);
   const restoredScrollRef = useRef(false);
+  const lastHandledJumpSeqRef = useRef<number>(0);
+  const lastHandledSyncSeqRef = useRef<number>(0);
+
+  const updateDockPosition = useCallback((nextPos: AnnotationDockPosition) => {
+    setDockPosition(nextPos);
+    setDockMenuOpen(false);
+    try {
+      localStorage.setItem(DOCK_POS_STORAGE_KEY, nextPos);
+    } catch {
+      // Ignore storage write errors
+    }
+  }, []);
+
+  const handleDockGripPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    let moved = false;
+    let latestTarget: AnnotationDockPosition = dockPosition;
+
+    const computeNearestEdge = (clientX: number, clientY: number): AnnotationDockPosition => {
+      const stage = stageRef.current;
+      if (!stage) return dockPosition;
+      const rect = stage.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return dockPosition;
+      const dTop = Math.max(0, clientY - rect.top) / rect.height;
+      const dBottom = Math.max(0, rect.bottom - clientY) / rect.height;
+      const dLeft = Math.max(0, clientX - rect.left) / rect.width;
+      const dRight = Math.max(0, rect.right - clientX) / rect.width;
+      const min = Math.min(dTop, dBottom, dLeft, dRight);
+      if (min === dLeft) return 'left';
+      if (min === dRight) return 'right';
+      if (min === dBottom) return 'bottom';
+      return 'top';
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const dist = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY);
+      if (!moved && dist > 6) {
+        moved = true;
+        setDockMenuOpen(false);
+      }
+      if (moved) {
+        latestTarget = computeNearestEdge(moveEvent.clientX, moveEvent.clientY);
+        setDraggingDockTarget(latestTarget);
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      if (moved) {
+        setDraggingDockTarget(null);
+        updateDockPosition(latestTarget);
+      } else {
+        setDockMenuOpen((v) => !v);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const isPageEditorOpen = Boolean(snapshot.isPageEditorOpen);
 
   // Sync local state when switching tabId or waking from hibernation
   useEffect(() => {
     setCurrentPage(snapshot.page || 1);
-    setPageInput(String(snapshot.page || 1));
     setZoom(snapshot.zoom || 1);
+    setUndoStack([]);
+    setRedoStack([]);
     restoredScrollRef.current = false;
   }, [tabId, file.id, file.revision]);
+
+  // Cancel TTS if unmounted
+  useEffect(() => {
+    return () => {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
 
   // Load PDF through decoupled IPdfEngine
   useEffect(() => {
@@ -93,7 +285,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     };
   }, [file.id, file.pdfBytes, file.revision, onPdfLoaded]);
 
-  // Measure viewport width for Fit-Width calculation
+  // Measure viewport dimensions for Fit-Width / Fit-Page calculation
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === 'undefined') return;
@@ -102,11 +294,14 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         if (entry.contentRect.width > 120) {
           setContainerWidth(entry.contentRect.width);
         }
+        if (entry.contentRect.height > 120) {
+          setContainerHeight(entry.contentRect.height);
+        }
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
-  }, [isPageEditorOpen]);
+  }, [isPageEditorOpen, showAnnotationsList]);
 
   // Restore scrollTop or target page once metadata is ready after mount/wake
   useEffect(() => {
@@ -125,22 +320,34 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     });
   }, [isPageEditorOpen, meta, snapshot.page, snapshot.scrollTop]);
 
-  // Handle jump requests from left sidebar PDF Thumbnails
+  // Handle jump requests from left sidebar PDF Outline / Thumbnails (once per seq)
   useEffect(() => {
     if (!jumpToPageRequest || !meta || isPageEditorOpen) return;
+    if (jumpToPageRequest.seq === lastHandledJumpSeqRef.current) return;
+    lastHandledJumpSeqRef.current = jumpToPageRequest.seq;
+
     const targetPage = Math.max(1, Math.min(meta.pageCount, jumpToPageRequest.page));
     const el = pageRefs.current[targetPage];
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
       setCurrentPage(targetPage);
-      setPageInput(String(targetPage));
       onUpdateSnapshot(tabId, { page: targetPage });
     }
-  }, [isPageEditorOpen, jumpToPageRequest, meta, onUpdateSnapshot, tabId]);
+  }, [
+    isPageEditorOpen,
+    jumpToPageRequest?.page,
+    jumpToPageRequest?.seq,
+    meta,
+    onUpdateSnapshot,
+    tabId,
+  ]);
 
-  // Handle synchronized scrolling from sibling pane
+  // Handle synchronized scrolling from sibling pane (once per seq)
   useEffect(() => {
     if (!externalScrollRatio || isPageEditorOpen) return;
+    if (externalScrollRatio.seq === lastHandledSyncSeqRef.current) return;
+    lastHandledSyncSeqRef.current = externalScrollRatio.seq;
+
     const el = scrollRef.current;
     if (!el) return;
     const maxScroll = el.scrollHeight - el.clientHeight;
@@ -150,33 +357,82 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     requestAnimationFrame(() => {
       suppressSyncRef.current = false;
     });
-  }, [externalScrollRatio, isPageEditorOpen]);
+  }, [externalScrollRatio?.ratio, externalScrollRatio?.seq, isPageEditorOpen]);
 
-  // Compute base fit scale so 100% zoom fits pane cleanly with breathing room
+  // Run full-text search through decoupled IPdfEngine when query changes
+  useEffect(() => {
+    if (!searchOpen || !meta) return;
+    const q = searchQuery.trim();
+    if (!q) {
+      setSearchHits([]);
+      setActiveHitIdx(0);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      pdfEngine
+        .searchDocumentText(file.id, q)
+        .then((hits) => {
+          if (cancelled) return;
+          setSearchHits(hits);
+          setActiveHitIdx(0);
+          if (hits.length > 0) {
+            const target = pageRefs.current[hits[0].pageNumber];
+            target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            setCurrentPage(hits[0].pageNumber);
+            onUpdateSnapshot(tabId, { page: hits[0].pageNumber });
+          }
+        })
+        .catch(() => {
+          // Ignore search cancel
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [file.id, meta, onUpdateSnapshot, searchOpen, searchQuery, tabId]);
+
+  const isQuarterTurn = viewRotation % 180 !== 0;
+
+  // Compute base fit scale so 100% zoom fits pane cleanly (adapting to spread & rotation)
   const baseFitScale = useMemo(() => {
     if (!meta || meta.pages.length === 0) return 1;
-    const firstWidth = meta.pages[0].width || 595;
-    const targetWidth = Math.max(280, Math.min(containerWidth - 56, 860));
-    return targetWidth / firstWidth;
-  }, [containerWidth, meta]);
+    const first = meta.pages[0];
+    const effectivePageW = isQuarterTurn ? first.height || 842 : first.width || 595;
+    const availableW = twoPageSpread
+      ? Math.max(240, (containerWidth - 72) / 2)
+      : Math.max(280, Math.min(containerWidth - 56, 860));
+    return availableW / effectivePageW;
+  }, [containerWidth, isQuarterTurn, meta, twoPageSpread]);
 
   const effectiveScale = baseFitScale * zoom;
 
   const updateZoom = useCallback(
     (nextZoom: number) => {
-      const clamped = Math.round(Math.max(0.5, Math.min(2.5, nextZoom)) * 100) / 100;
+      const clamped = Math.round(Math.max(0.45, Math.min(2.5, nextZoom)) * 100) / 100;
       setZoom(clamped);
       onUpdateSnapshot(tabId, { zoom: clamped });
     },
     [onUpdateSnapshot, tabId]
   );
 
+  const handleFitPage = useCallback(() => {
+    if (!meta || meta.pages.length === 0) return;
+    const first = meta.pages[0];
+    const effectivePageH = isQuarterTurn ? first.width || 595 : first.height || 842;
+    const targetHeight = Math.max(260, containerHeight - 130);
+    const idealScale = targetHeight / effectivePageH;
+    const nextZoom = baseFitScale > 0 ? idealScale / baseFitScale : 1;
+    updateZoom(nextZoom);
+  }, [baseFitScale, containerHeight, isQuarterTurn, meta, updateZoom]);
+
   const jumpToPage = useCallback(
     (target: number) => {
       if (!meta) return;
       const clamped = Math.max(1, Math.min(meta.pageCount, target));
       setCurrentPage(clamped);
-      setPageInput(String(clamped));
       onUpdateSnapshot(tabId, { page: clamped });
       const node = pageRefs.current[clamped];
       node?.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -186,20 +442,19 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   const handleScroll = useCallback(
     (e: React.UIEvent<HTMLDivElement>) => {
+      setSelectionBubble(null);
       const el = e.currentTarget;
       const maxScroll = Math.max(1, el.scrollHeight - el.clientHeight);
       const ratio = Math.min(1, Math.max(0, el.scrollTop / maxScroll));
 
-      // Determine page nearest to top-third of viewport
       if (meta) {
-        const viewportMid = el.scrollTop + el.clientHeight * 0.32;
+        const viewportMid = el.scrollTop + el.clientHeight * 0.35;
         let closestPage = currentPage;
         let minDist = Infinity;
         for (let p = 1; p <= meta.pageCount; p += 1) {
           const node = pageRefs.current[p];
           if (!node) continue;
-          const center = node.offsetTop + node.offsetHeight * 0.5;
-          const dist = Math.abs(center - viewportMid);
+          const dist = Math.abs(node.offsetTop - viewportMid);
           if (dist < minDist) {
             minDist = dist;
             closestPage = p;
@@ -207,17 +462,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
         }
         if (closestPage !== currentPage) {
           setCurrentPage(closestPage);
-          setPageInput(String(closestPage));
-          onUpdateSnapshot(tabId, {
-            page: closestPage,
-            scrollTop: el.scrollTop,
-            scrollRatio: ratio,
-          });
+          onUpdateSnapshot(tabId, { page: closestPage, scrollTop: el.scrollTop });
         } else {
-          onUpdateSnapshot(tabId, {
-            scrollTop: el.scrollTop,
-            scrollRatio: ratio,
-          });
+          onUpdateSnapshot(tabId, { scrollTop: el.scrollTop });
         }
       }
 
@@ -228,169 +475,1243 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
     [currentPage, meta, onEmitSyncScroll, onUpdateSnapshot, tabId]
   );
 
-  if (isPageEditorOpen) {
+  // Annotation mutations with full Undo / Redo stack
+  const commitAnnotations = useCallback(
+    (next: PdfAnnotation[], pushHistory = true) => {
+      if (pushHistory) {
+        setUndoStack((prev) => [...prev.slice(-39), annotations]);
+        setRedoStack([]);
+      }
+      onUpdateAnnotations(file.id, next);
+    },
+    [annotations, file.id, onUpdateAnnotations]
+  );
+
+  const handleAddAnnotation = useCallback(
+    (ann: PdfAnnotation) => {
+      commitAnnotations([...annotations, ann], true);
+    },
+    [annotations, commitAnnotations]
+  );
+
+  const handleUpdateAnnotation = useCallback(
+    (id: string, patch: Partial<PdfAnnotation>) => {
+      onUpdateAnnotations(
+        file.id,
+        annotations.map((item) =>
+          item.id === id ? ({ ...item, ...patch } as PdfAnnotation) : item
+        )
+      );
+    },
+    [annotations, file.id, onUpdateAnnotations]
+  );
+
+  const handleDeleteAnnotation = useCallback(
+    (id: string) => {
+      commitAnnotations(
+        annotations.filter((item) => item.id !== id),
+        true
+      );
+    },
+    [annotations, commitAnnotations]
+  );
+
+  const handleUndo = useCallback(() => {
+    if (undoStack.length === 0) return;
+    const prevSnapshot = undoStack[undoStack.length - 1];
+    setUndoStack((s) => s.slice(0, -1));
+    setRedoStack((s) => [...s, annotations]);
+    onUpdateAnnotations(file.id, prevSnapshot);
+    onNotify('已撤销上一步批注操作');
+  }, [annotations, file.id, onNotify, onUpdateAnnotations, undoStack]);
+
+  const handleRedo = useCallback(() => {
+    if (redoStack.length === 0) return;
+    const nextSnapshot = redoStack[redoStack.length - 1];
+    setRedoStack((s) => s.slice(0, -1));
+    setUndoStack((s) => [...s, annotations]);
+    onUpdateAnnotations(file.id, nextSnapshot);
+    onNotify('已重做批注操作');
+  }, [annotations, file.id, onNotify, onUpdateAnnotations, redoStack]);
+
+  const handleToggleReadAloud = useCallback(async () => {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      onNotify('当前浏览器环境不支持语音朗读');
+      return;
+    }
+    if (isSpeaking) {
+      window.speechSynthesis.cancel();
+      setIsSpeaking(false);
+      return;
+    }
+    try {
+      const spans = await pdfEngine.getPageTextSpans(file.id, currentPage, 1, viewRotation);
+      const text = spans
+        .map((s) => s.str)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!text) {
+        onNotify(`第 ${currentPage} 页未检测到可朗读文本`);
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(text.slice(0, 2200));
+      utterance.onend = () => setIsSpeaking(false);
+      utterance.onerror = () => setIsSpeaking(false);
+      setIsSpeaking(true);
+      window.speechSynthesis.speak(utterance);
+      onNotify(`正在朗读第 ${currentPage} 页内容`);
+    } catch {
+      setIsSpeaking(false);
+    }
+  }, [currentPage, file.id, isSpeaking, onNotify, viewRotation]);
+
+  // Text selection -> Floating Quick Highlight / Underline / Comment Bubble
+  const handleViewportMouseUp = useCallback(() => {
+    if (tool !== 'select') {
+      setSelectionBubble(null);
+      return;
+    }
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.toString().trim() || sel.rangeCount === 0) {
+      setSelectionBubble(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const commonEl =
+      range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+        ? (range.commonAncestorContainer as HTMLElement)
+        : range.commonAncestorContainer.parentElement;
+    const pageEl = commonEl?.closest('[data-pdf-page]') as HTMLElement | null;
+    const viewportEl = scrollRef.current;
+    if (!pageEl || !viewportEl) {
+      setSelectionBubble(null);
+      return;
+    }
+
+    const pageNum = Number(pageEl.getAttribute('data-pdf-page'));
+    if (!Number.isFinite(pageNum) || pageNum < 1) return;
+
+    const pageRect = pageEl.getBoundingClientRect();
+    const rawRects = Array.from(range.getClientRects()).map((r) => ({
+      left: r.left,
+      top: r.top,
+      width: r.width,
+      height: r.height,
+    }));
+    const normalized = normalizeClientRects(pageRect, rawRects);
+    if (normalized.length === 0) {
+      setSelectionBubble(null);
+      return;
+    }
+
+    const rangeBox = range.getBoundingClientRect();
+    const vpBox = viewportEl.getBoundingClientRect();
+    const left = Math.max(
+      12,
+      Math.min(
+        viewportEl.clientWidth - 200,
+        rangeBox.left - vpBox.left + rangeBox.width / 2 - 92
+      )
+    );
+    const top = Math.max(56, rangeBox.top - vpBox.top + viewportEl.scrollTop - 42);
+
+    setSelectionBubble({
+      pageNumber: pageNum,
+      left,
+      top,
+      quotedText: sel.toString().trim().slice(0, 320),
+      rects: normalized,
+    });
+  }, [tool]);
+
+  const applySelectionAction = (mode: 'highlight' | 'underline' | 'comment') => {
+    if (!selectionBubble) return;
+    const id = createRuntimeId('ann-sel');
+    const chosenColor = activeColor === '#1C1B18' ? '#E5A00D' : activeColor;
+    handleAddAnnotation({
+      id,
+      kind: mode === 'underline' ? 'underline' : 'highlight',
+      pageNumber: selectionBubble.pageNumber,
+      rects: selectionBubble.rects,
+      color: chosenColor,
+      opacity: mode === 'underline' ? 0.92 : 0.36,
+      quotedText: selectionBubble.quotedText,
+      comment: mode === 'comment' ? '' : undefined,
+      createdAt: Date.now(),
+    });
+    if (mode === 'comment') {
+      setActiveNoteId(id);
+    }
+    window.getSelection()?.removeAllRanges();
+    setSelectionBubble(null);
+  };
+
+  // Hand-pan drag handlers on viewport
+  const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (tool !== 'hand' || e.button !== 0) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    e.preventDefault();
+    panStateRef.current = {
+      active: true,
+      startX: e.clientX,
+      startY: e.clientY,
+      scrollLeft: el.scrollLeft,
+      scrollTop: el.scrollTop,
+    };
+    setIsPanning(true);
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!panStateRef.current.active) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const dx = e.clientX - panStateRef.current.startX;
+    const dy = e.clientY - panStateRef.current.startY;
+    el.scrollLeft = panStateRef.current.scrollLeft - dx;
+    el.scrollTop = panStateRef.current.scrollTop - dy;
+  };
+
+  const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!panStateRef.current.active) return;
+    panStateRef.current.active = false;
+    setIsPanning(false);
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  };
+
+  const handleExportDigestMarkdown = () => {
+    if (annotations.length === 0) {
+      onNotify('当前 PDF 暂无批注可导出');
+      return;
+    }
+    const md = exportAnnotationsToMarkdown(file.name, annotations);
+    const baseName = file.name.replace(/\.pdf$/i, '');
+    onExportAnnotationsNote(`${baseName}_批注摘录.md`, md);
+  };
+
+  const handleSelectTool = (nextTool: PdfAnnotationTool) => {
+    setTool(nextTool);
+    setSelectionBubble(null);
+    // Friendly default: when switching from ink black to highlighter, auto-pick warm amber
+    if (nextTool === 'highlight' && activeColor === '#1C1B18') {
+      setActiveColor('#E5A00D');
+    }
+  };
+
+  // Page Editor View (Thumbnail grid manipulation)
+  if (isPageEditorOpen && file.pdfBytes) {
     return (
       <PdfPageEditor
         file={file}
         onExitEditor={() => onUpdateSnapshot(tabId, { isPageEditorOpen: false })}
-        onApplyEditedPdf={onApplyEditedPdf}
+        onApplyEditedPdf={(fileId, nextBytes, pageCount) => {
+          onApplyEditedPdf(fileId, nextBytes, pageCount);
+          onUpdateSnapshot(tabId, { isPageEditorOpen: false, page: 1, scrollTop: 0 });
+        }}
         onOpenExtractedPdf={onOpenExtractedPdf}
         onNotify={onNotify}
       />
     );
   }
 
+  const totalPages = meta?.pageCount ?? file.pdfPageCount ?? 1;
+  const fileSizeLabel = formatFileSize(file.pdfBytes?.byteLength ?? 0);
+  const paperSizeLabel =
+    meta && meta.pages[0]
+      ? detectPaperSizeLabel(meta.pages[0].width, meta.pages[0].height)
+      : 'A4';
+  const readPercent =
+    totalPages <= 1
+      ? 100
+      : Math.round(((Math.min(currentPage, totalPages) - 1) / (totalPages - 1)) * 100);
+
+  const navigateSearchHit = (delta: number) => {
+    if (searchHits.length === 0) return;
+    const nextIdx = (activeHitIdx + delta + searchHits.length) % searchHits.length;
+    setActiveHitIdx(nextIdx);
+    jumpToPage(searchHits[nextIdx].pageNumber);
+  };
+
   return (
-    <div className="flex flex-col h-full min-h-0 bg-[#EFECE5] dark:bg-[#111317]">
-      {/* Compact PDF Reader Toolbar */}
-      <div className="flex items-center justify-between gap-2 px-3 h-9 border-b border-[#E5E3DC] dark:border-[#242731] bg-[#FAF9F6] dark:bg-[#181A20] shrink-0">
-        {/* Page navigation */}
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={() => jumpToPage(currentPage - 1)}
-            disabled={currentPage <= 1}
-            aria-label="上一页"
-            className="p-1 rounded text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EAE7DF] dark:hover:bg-[#242834] disabled:opacity-35"
-          >
-            <ChevronLeft className="w-3.5 h-3.5" />
-          </button>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              const parsed = parseInt(pageInput, 10);
-              if (!Number.isNaN(parsed)) jumpToPage(parsed);
-            }}
-            className="inline-flex items-center gap-1 text-xs font-mono tabular-nums"
-          >
-            <input
-              type="text"
-              aria-label="跳转页码"
-              value={pageInput}
-              onChange={(e) => setPageInput(e.target.value)}
-              onBlur={() => {
-                const parsed = parseInt(pageInput, 10);
-                if (!Number.isNaN(parsed) && meta && parsed >= 1 && parsed <= meta.pageCount) {
-                  jumpToPage(parsed);
-                } else {
-                  setPageInput(String(currentPage));
-                }
-              }}
-              className="w-10 text-center py-0.5 rounded border border-[#DDDAD0] dark:border-[#2D313E] bg-white dark:bg-[#13151A] text-[#1C1B18] dark:text-[#ECEEF2] focus:outline-none focus:border-[#3B5BDB]"
-            />
-            <span className="text-[#7A776F] dark:text-[#848B9B]">
-              / {meta?.pageCount ?? file.pdfPageCount ?? '—'}
+    <div className="flex flex-col h-full w-full min-h-0 bg-[#E6E3DA] dark:bg-[#101216] relative">
+      {/* Compact Minimalist PDF Header Bar (Search + Annotate Toggle + Digest + Page Editor + Export) */}
+      <div className="h-9 px-3 flex items-center justify-between gap-2 border-b border-[#DEDAD0] dark:border-[#242731] bg-[#F7F5EE] dark:bg-[#181A20] shrink-0">
+        {/* Left: Search input when active, else calm subtle status */}
+        <div className="flex items-center gap-1.5 min-w-0 flex-1">
+          {searchOpen ? (
+            <div className="flex items-center gap-1.5 max-w-xs w-full bg-white dark:bg-[#12141A] border border-[#D8D4C9] dark:border-[#2E3240] rounded-lg px-2 py-0.5">
+              <Search className="w-3.5 h-3.5 text-[#7A776F] shrink-0" />
+              <input
+                autoFocus
+                type="text"
+                aria-label="在 PDF 中搜索文本"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') navigateSearchHit(1);
+                  if (e.key === 'Escape') {
+                    setSearchOpen(false);
+                    setSearchQuery('');
+                    setSearchHits([]);
+                  }
+                }}
+                placeholder="检索 PDF 全文..."
+                className="flex-1 min-w-0 bg-transparent text-xs text-[#1C1B18] dark:text-[#ECEEF2] focus:outline-none"
+              />
+              {searchQuery.trim() && (
+                <span className="text-[11px] font-mono tabular-nums text-[#7A776F] dark:text-[#8E95A5] shrink-0">
+                  {searchHits.length > 0 ? `${activeHitIdx + 1}/${searchHits.length} 页` : '0 匹配'}
+                </span>
+              )}
+              {searchHits.length > 1 && (
+                <div className="flex items-center shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => navigateSearchHit(-1)}
+                    aria-label="上一处匹配"
+                    className="p-0.5 text-[#5C5952] dark:text-[#9CA3B4] hover:text-[#1C1B18]"
+                  >
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateSearchHit(1)}
+                    aria-label="下一处匹配"
+                    className="p-0.5 text-[#5C5952] dark:text-[#9CA3B4] hover:text-[#1C1B18]"
+                  >
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchOpen(false);
+                  setSearchQuery('');
+                  setSearchHits([]);
+                }}
+                aria-label="关闭搜索"
+                className="p-0.5 text-[#7A776F] hover:text-[#1C1B18] dark:hover:text-white shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          ) : viewRotation !== 0 ? (
+            <span className="text-xs text-[#7A776F] dark:text-[#8A91A2] truncate">
+              视图旋转 {viewRotation}°
             </span>
-          </form>
-
-          <button
-            type="button"
-            onClick={() => jumpToPage(currentPage + 1)}
-            disabled={!meta || currentPage >= meta.pageCount}
-            aria-label="下一页"
-            className="p-1 rounded text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EAE7DF] dark:hover:bg-[#242834] disabled:opacity-35"
-          >
-            <ChevronRight className="w-3.5 h-3.5" />
-          </button>
+          ) : null}
         </div>
 
-        {/* Zoom Controls */}
-        <div className="flex items-center gap-1">
+        {/* Right: Clean icon actions echoing Screenshot 1 */}
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
-            onClick={() => updateZoom(zoom - 0.15)}
-            aria-label="缩小"
-            className="p-1 rounded text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EAE7DF] dark:hover:bg-[#242834]"
+            aria-pressed={searchOpen}
+            aria-label="全文搜索"
+            title="检索 PDF 全文"
+            onClick={() => setSearchOpen((v) => !v)}
+            className={`p-1.5 rounded-lg transition-colors ${
+              searchOpen
+                ? 'bg-[#EAE7DE] dark:bg-[#252936] text-[#1C1B18] dark:text-white'
+                : 'text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECE9E0] dark:hover:bg-[#232631]'
+            }`}
           >
-            <ZoomOut className="w-3.5 h-3.5" />
+            <Search className="w-3.5 h-3.5" />
           </button>
-          <span className="w-12 text-center text-xs font-mono tabular-nums text-[#4F4D46] dark:text-[#B4BAC8]">
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            onClick={() => updateZoom(zoom + 0.15)}
-            aria-label="放大"
-            className="p-1 rounded text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EAE7DF] dark:hover:bg-[#242834]"
-          >
-            <ZoomIn className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => updateZoom(1)}
-            aria-label="适合宽度"
-            title="适合窗格宽度 (100%)"
-            className="p-1 rounded text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EAE7DF] dark:hover:bg-[#242834]"
-          >
-            <Maximize2 className="w-3.5 h-3.5" />
-          </button>
-        </div>
 
-        {/* Page Editor & Save Actions */}
-        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            aria-pressed={showAnnotationDock}
+            aria-label="切换 PDF 批注浮动工具栏"
+            title={showAnnotationDock ? '收起批注工具栏' : '展开批注工具栏'}
+            onClick={() => setShowAnnotationDock((v) => !v)}
+            className={`p-1.5 rounded-lg border transition-colors ${
+              showAnnotationDock
+                ? 'bg-[#FAF9F5] dark:bg-[#232832] border-[#DCD7CA] dark:border-[#343A4A] text-[#2B6E5C] dark:text-[#6EE7B7] shadow-2xs'
+                : 'border-transparent text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECE9E0] dark:hover:bg-[#232631]'
+            }`}
+          >
+            <PenLine className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={showAnnotationsList}
+            onClick={() => setShowAnnotationsList((v) => !v)}
+            title="查看全部批注并导出 Markdown 笔记"
+            className={`inline-flex items-center gap-1 px-2 py-1 text-xs rounded-lg transition-colors whitespace-nowrap shrink-0 ${
+              showAnnotationsList
+                ? 'bg-[#2B6E5C]/12 text-[#2B6E5C] dark:bg-[#6EE7B7]/16 dark:text-[#6EE7B7] font-medium'
+                : 'text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECE9E0] dark:hover:bg-[#232631]'
+            }`}
+          >
+            <MessageSquareText className="w-3.5 h-3.5" />
+            <span className="font-mono tabular-nums">批注 ({annotations.length})</span>
+          </button>
+
+          <span className="mx-0.5 h-3.5 w-px bg-[#DFDBD1] dark:bg-[#2B2F3C]" aria-hidden="true" />
+
+          <button
+            type="button"
+            disabled={!file.pdfBytes}
             onClick={() => onUpdateSnapshot(tabId, { isPageEditorOpen: true })}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded text-[#3B3934] dark:text-[#DCE0EA] bg-white dark:bg-[#222530] border border-[#DDDAD0] dark:border-[#2F3342] hover:border-[#3B5BDB] dark:hover:border-[#6C8CFF] transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg text-[#2B6E5C] dark:text-[#7CEAC0] hover:bg-[#2B6E5C]/10 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
           >
             <LayoutGrid className="w-3.5 h-3.5" />
             <span>页面编辑</span>
           </button>
+
           <button
             type="button"
+            disabled={!file.pdfBytes}
             onClick={() => onSavePdf(file.id)}
             aria-label="保存或导出 PDF"
-            title="保存 / 导出 PDF"
-            className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EAE7DF] dark:hover:bg-[#242834] whitespace-nowrap"
+            title="导出/保存 PDF（自动写入全部批注）"
+            className="p-1.5 rounded-lg text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECE9E0] dark:hover:bg-[#232631] disabled:opacity-40 transition-colors shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
           </button>
         </div>
       </div>
 
-      {/* Virtualized PDF Page Viewport */}
-      <div
-        ref={scrollRef}
-        onScroll={handleScroll}
-        className="flex-1 min-h-0 overflow-auto px-4 py-6"
-        data-testid="pdf-viewport"
-        data-current-page={currentPage}
-      >
-        {error ? (
-          <div className="max-w-md mx-auto mt-12 p-5 rounded-lg border border-rose-300 dark:border-rose-800 bg-white dark:bg-[#181A20] text-sm text-rose-700 dark:text-rose-400">
-            无法解析 PDF 文档：{error}
+      {/* Main Stage: PDF Canvas + 4-Edge Dockable Annotation Bar + Floating Bottom Reader Dock + Optional Annotations Drawer */}
+      <div className="flex-1 min-h-0 flex overflow-hidden relative">
+        <div ref={stageRef} className="flex-1 min-w-0 min-h-0 relative flex flex-col">
+          {/* Magnetic Edge Snap Preview while dragging the annotation bar */}
+          {draggingDockTarget && (
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute z-30 rounded-2xl border-2 border-dashed border-[#2B6E5C]/65 dark:border-[#6EE7B7]/65 bg-[#2B6E5C]/10 dark:bg-[#6EE7B7]/10 transition-all ${
+                draggingDockTarget === 'top'
+                  ? 'top-2.5 left-12 right-12 h-11'
+                  : draggingDockTarget === 'bottom'
+                    ? 'bottom-20 left-12 right-12 h-11'
+                    : draggingDockTarget === 'left'
+                      ? 'left-2.5 top-12 bottom-16 w-12'
+                      : 'right-2.5 top-12 bottom-16 w-12'
+              }`}
+            />
+          )}
+
+          {/* 4-EDGE DOCKABLE FLOATING ANNOTATION BAR */}
+          {showAnnotationDock && (() => {
+            const isVerticalDock = dockPosition === 'left' || dockPosition === 'right';
+            const dockWrapperPosClass =
+              dockPosition === 'top'
+                ? 'top-3 left-1/2 -translate-x-1/2 max-w-[calc(100%-20px)] w-max'
+                : dockPosition === 'bottom'
+                  ? `${bottomDockExpanded ? 'bottom-22' : 'bottom-16'} left-1/2 -translate-x-1/2 max-w-[calc(100%-20px)] w-max`
+                  : dockPosition === 'left'
+                    ? 'left-2.5 top-1/2 -translate-y-1/2 max-h-[calc(100%-92px)]'
+                    : 'right-2.5 top-1/2 -translate-y-1/2 max-h-[calc(100%-92px)]';
+
+            const dividerClass = isVerticalDock
+              ? 'my-0.5 w-5 h-px bg-[#E2DED4] dark:bg-[#2E3240] shrink-0'
+              : 'mx-1 h-4 w-px bg-[#E2DED4] dark:bg-[#2E3240] shrink-0';
+
+            const dockPopoverPosClass =
+              dockPosition === 'top'
+                ? 'top-full left-0 mt-1.5'
+                : dockPosition === 'bottom'
+                  ? 'bottom-full left-0 mb-1.5'
+                  : dockPosition === 'left'
+                    ? 'left-full top-0 ml-1.5'
+                    : 'right-full top-0 mr-1.5';
+
+            return (
+              <div
+                role="toolbar"
+                aria-label="PDF 批注工具栏"
+                aria-orientation={isVerticalDock ? 'vertical' : 'horizontal'}
+                data-testid="pdf-floating-annotation-dock"
+                data-dock-position={dockPosition}
+                className={`absolute z-20 ${dockWrapperPosClass}`}
+              >
+                <div
+                  className={`relative rounded-2xl border border-[#DDD9CE] dark:border-[#2E3240] bg-[#FAF9F4]/95 dark:bg-[#1B1E26]/95 backdrop-blur-sm shadow-[0_6px_22px_rgba(28,27,24,0.09)] ${
+                    isVerticalDock
+                      ? 'flex flex-col items-center gap-1 px-1.5 py-2 max-h-[calc(100vh-200px)] overflow-y-auto'
+                      : 'flex flex-wrap items-center justify-center gap-x-0.5 gap-y-1 px-2 py-1'
+                  }`}
+                >
+                  {/* Drag-to-dock Grip + Click for 4-Edge Quick Switch */}
+                  <button
+                    type="button"
+                    onPointerDown={handleDockGripPointerDown}
+                    aria-label="拖拽停靠批注栏位置或点击切换停靠边"
+                    aria-expanded={dockMenuOpen}
+                    title="拖拽到页面上/下/左/右边缘停靠，或点击快速切换"
+                    className={`rounded-lg flex items-center justify-center text-[#8A867D] dark:text-[#7D8496] hover:text-[#1C1B18] dark:hover:text-white hover:bg-[#EFECE4] dark:hover:bg-[#272B38] cursor-grab active:cursor-grabbing transition-colors shrink-0 ${
+                      isVerticalDock ? 'w-7 h-5' : 'w-5 h-7'
+                    }`}
+                  >
+                    {isVerticalDock ? (
+                      <GripHorizontal className="w-3.5 h-3.5" />
+                    ) : (
+                      <GripVertical className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+
+                  <span className={dividerClass} aria-hidden="true" />
+
+                  {/* Tool Icons Group */}
+                  <div
+                    className={
+                      isVerticalDock
+                        ? 'grid grid-cols-2 gap-0.5 shrink-0'
+                        : 'flex items-center gap-0.5 shrink-0'
+                    }
+                  >
+                    <DockIconBtn
+                      active={tool === 'select'}
+                      label="选择文本"
+                      onClick={() => handleSelectTool('select')}
+                    >
+                      <MousePointer2 className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'pen'}
+                      label="画笔"
+                      onClick={() => handleSelectTool('pen')}
+                    >
+                      <PenLine className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'highlight'}
+                      label="高亮"
+                      onClick={() => handleSelectTool('highlight')}
+                    >
+                      <Highlighter className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'line'}
+                      label="直线"
+                      onClick={() => handleSelectTool('line')}
+                    >
+                      <svg
+                        viewBox="0 0 16 16"
+                        className="w-3.5 h-3.5"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.6"
+                        strokeLinecap="round"
+                      >
+                        <line x1="3" y1="13" x2="13" y2="3" />
+                      </svg>
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'arrow'}
+                      label="箭头"
+                      onClick={() => handleSelectTool('arrow')}
+                    >
+                      <ArrowUpRight className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'rect'}
+                      label="矩形框"
+                      onClick={() => handleSelectTool('rect')}
+                    >
+                      <Square className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'filledRect'}
+                      label="实心色块"
+                      onClick={() => handleSelectTool('filledRect')}
+                    >
+                      <span className="w-3 h-2.5 rounded-[2.5px] bg-current block" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'ellipse'}
+                      label="椭圆"
+                      onClick={() => handleSelectTool('ellipse')}
+                    >
+                      <Circle className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'text'}
+                      label="文字标注"
+                      onClick={() => handleSelectTool('text')}
+                    >
+                      <AlignLeft className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'note'}
+                      label="评论评注"
+                      onClick={() => handleSelectTool('note')}
+                    >
+                      <StickyNote className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+
+                    <DockIconBtn
+                      active={tool === 'eraser'}
+                      label="橡皮擦"
+                      onClick={() => handleSelectTool('eraser')}
+                    >
+                      <Eraser className="w-3.5 h-3.5" />
+                    </DockIconBtn>
+                  </div>
+
+                  <span className={dividerClass} aria-hidden="true" />
+
+                  {/* Color Swatch Circles + Custom Color Picker */}
+                  <div
+                    className={
+                      isVerticalDock
+                        ? 'grid grid-cols-2 place-items-center gap-1.5 py-0.5 shrink-0'
+                        : 'flex items-center gap-1 px-0.5 shrink-0'
+                    }
+                    role="group"
+                    aria-label="批注颜色"
+                  >
+                    {ANNOTATION_COLORS.map((c) => {
+                      const selected = activeColor.toLowerCase() === c.hex.toLowerCase();
+                      return (
+                        <button
+                          key={c.hex}
+                          type="button"
+                          aria-label={`颜色：${c.name}`}
+                          aria-pressed={selected}
+                          title={c.name}
+                          onClick={() => setActiveColor(c.hex)}
+                          style={{ backgroundColor: c.hex }}
+                          className={`w-3.5 h-3.5 rounded-full transition-transform shrink-0 ${
+                            selected
+                              ? 'ring-2 ring-offset-1 ring-[#2B6E5C] dark:ring-[#6EE7B7] dark:ring-offset-[#1B1E26] scale-105'
+                              : 'hover:scale-110'
+                          }`}
+                        />
+                      );
+                    })}
+
+                    <label
+                      title="自定义颜色"
+                      className="w-5 h-5 rounded-md flex items-center justify-center text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EFECE4] dark:hover:bg-[#272B38] cursor-pointer transition-colors shrink-0 relative"
+                    >
+                      <Plus className="w-3 h-3" />
+                      <input
+                        type="color"
+                        aria-label="自定义批注颜色"
+                        value={activeColor}
+                        onChange={(e) => setActiveColor(e.target.value)}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+
+                  <span className={dividerClass} aria-hidden="true" />
+
+                  {/* 5 Ascending Stroke-Width Dots + Opacity Square + Undo/Redo */}
+                  <div
+                    className={
+                      isVerticalDock
+                        ? 'flex flex-col items-center gap-1 shrink-0'
+                        : 'flex items-center gap-0.5 shrink-0'
+                    }
+                  >
+                    <div
+                      className={
+                        isVerticalDock
+                          ? 'grid grid-cols-2 place-items-center gap-0.5 shrink-0'
+                          : 'flex items-center gap-0.5 shrink-0'
+                      }
+                      role="group"
+                      aria-label="线条粗细"
+                    >
+                      {STROKE_WIDTH_PRESETS.map((sw) => {
+                        const selected = strokeWidth === sw.value;
+                        return (
+                          <button
+                            key={sw.value}
+                            type="button"
+                            aria-label={`粗细：${sw.label}`}
+                            aria-pressed={selected}
+                            title={`粗细：${sw.label}`}
+                            onClick={() => setStrokeWidth(sw.value)}
+                            className={`w-6 h-6 rounded-lg flex items-center justify-center transition-colors shrink-0 ${
+                              selected
+                                ? 'bg-[#EAE6DC] dark:bg-[#2A2E3B]'
+                                : 'hover:bg-[#F1EEE7] dark:hover:bg-[#232631]'
+                            }`}
+                          >
+                            <span
+                              className="rounded-full bg-[#1C1B18] dark:bg-[#ECEEF2] block"
+                              style={{ width: `${sw.dotPx}px`, height: `${sw.dotPx}px` }}
+                            />
+                          </button>
+                        );
+                      })}
+
+                      {!isVerticalDock && (
+                        <span
+                          className="mx-1 h-3.5 w-px bg-[#E2DED4] dark:bg-[#2E3240] shrink-0"
+                          aria-hidden="true"
+                        />
+                      )}
+
+                      <button
+                        type="button"
+                        aria-label={opacity >= 0.9 ? '切换半透明不透明度' : '切换实色不透明度'}
+                        aria-pressed={opacity < 0.9}
+                        title={
+                          opacity >= 0.9
+                            ? '当前：实色 (100%)，点击切换半透明'
+                            : '当前：半透明 (45%)，点击切换实色'
+                        }
+                        onClick={() => setOpacity((v) => (v >= 0.9 ? 0.45 : 1))}
+                        className="w-6 h-6 rounded-lg flex items-center justify-center hover:bg-[#F1EEE7] dark:hover:bg-[#232631] transition-colors shrink-0"
+                      >
+                        <span
+                          className="w-3 h-3 rounded-[2.5px] block border border-black/20 dark:border-white/25 transition-opacity"
+                          style={{ backgroundColor: activeColor, opacity }}
+                        />
+                      </button>
+                    </div>
+
+                    <span className={dividerClass} aria-hidden="true" />
+
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleUndo}
+                        disabled={undoStack.length === 0}
+                        aria-label="撤销"
+                        title="撤销上一步批注"
+                        className="w-6 h-6 rounded-lg flex items-center justify-center text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EFECE4] dark:hover:bg-[#272B38] disabled:opacity-30 transition-colors shrink-0"
+                      >
+                        <Undo2 className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRedo}
+                        disabled={redoStack.length === 0}
+                        aria-label="重做"
+                        title="重做批注"
+                        className="w-6 h-6 rounded-lg flex items-center justify-center text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EFECE4] dark:hover:bg-[#272B38] disabled:opacity-30 transition-colors shrink-0"
+                      >
+                        <Redo2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 4-Edge Quick Dock Switcher Popover (outside scrollable rail so never clipped) */}
+                {dockMenuOpen && (
+                  <div
+                    role="group"
+                    aria-label="切换批注栏停靠位置"
+                    className={`absolute z-30 flex items-center gap-1 p-1 rounded-xl border border-[#DDD9CE] dark:border-[#2E3240] bg-[#FAF9F4] dark:bg-[#1B1E26] shadow-lg whitespace-nowrap ${dockPopoverPosClass}`}
+                  >
+                    {(
+                      [
+                        { pos: 'top', label: '上', aria: '停靠顶部' },
+                        { pos: 'bottom', label: '下', aria: '停靠底部' },
+                        { pos: 'left', label: '左', aria: '停靠左侧' },
+                        { pos: 'right', label: '右', aria: '停靠右侧' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.pos}
+                        type="button"
+                        aria-label={opt.aria}
+                        aria-pressed={dockPosition === opt.pos}
+                        onClick={() => updateDockPosition(opt.pos)}
+                        className={`px-2 py-1 text-xs rounded-lg transition-colors ${
+                          dockPosition === opt.pos
+                            ? 'bg-[#2B6E5C] text-white dark:bg-[#6EE7B7] dark:text-[#12141A] font-medium'
+                            : 'text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EFECE4] dark:hover:bg-[#252834]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Virtualized PDF Scrollable Canvas */}
+          <div
+            ref={scrollRef}
+            onScroll={handleScroll}
+            onMouseUp={handleViewportMouseUp}
+            onPointerDown={handleViewportPointerDown}
+            onPointerMove={handleViewportPointerMove}
+            onPointerUp={handleViewportPointerUp}
+            onClick={() => {
+              if (activeNoteId) setActiveNoteId(null);
+              if (dockMenuOpen) setDockMenuOpen(false);
+            }}
+            className={`flex-1 min-w-0 min-h-0 overflow-auto relative ${
+              showAnnotationDock && dockPosition === 'top' ? 'pt-22' : 'pt-6'
+            } ${
+              showAnnotationDock && dockPosition === 'bottom' ? 'pb-38' : 'pb-24'
+            } ${
+              showAnnotationDock && dockPosition === 'left'
+                ? 'pl-20 pr-5'
+                : showAnnotationDock && dockPosition === 'right'
+                  ? 'pl-5 pr-20'
+                  : 'px-5'
+            } ${
+              tool === 'hand'
+                ? isPanning
+                  ? 'cursor-grabbing select-none'
+                  : 'cursor-grab select-none'
+                : ''
+            }`}
+            data-testid="pdf-viewport"
+            data-current-page={currentPage}
+          >
+            {/* Floating Quick-Highlight Bubble when selecting text in Select mode */}
+            {selectionBubble && (
+              <div
+                onMouseDown={(e) => e.preventDefault()}
+                style={{ left: `${selectionBubble.left}px`, top: `${selectionBubble.top}px` }}
+                className="absolute z-30 flex items-center gap-1 px-1.5 py-1 rounded-xl border border-[#DCD8CD] dark:border-[#2E3240] bg-[#FAF9F5] dark:bg-[#1A1D24] shadow-lg"
+              >
+                <button
+                  type="button"
+                  onClick={() => applySelectionAction('highlight')}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-lg text-[#1C1B18] dark:text-[#ECEEF2] hover:bg-[#EFECE4] dark:hover:bg-[#252834] whitespace-nowrap"
+                >
+                  <Highlighter className="w-3 h-3" />
+                  <span>高亮</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applySelectionAction('underline')}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-lg text-[#1C1B18] dark:text-[#ECEEF2] hover:bg-[#EFECE4] dark:hover:bg-[#252834] whitespace-nowrap"
+                >
+                  <Underline className="w-3 h-3" />
+                  <span>下划线</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applySelectionAction('comment')}
+                  className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded-lg text-[#2B6E5C] dark:text-[#6EE7B7] hover:bg-[#EFECE4] dark:hover:bg-[#252834] whitespace-nowrap"
+                >
+                  <MessageSquarePlus className="w-3 h-3" />
+                  <span>评注</span>
+                </button>
+              </div>
+            )}
+
+            {error ? (
+              <div className="max-w-md mx-auto mt-12 p-5 rounded-lg border border-rose-300 dark:border-rose-800 bg-white dark:bg-[#181A20] text-sm text-rose-700 dark:text-rose-400">
+                无法解析 PDF 文档：{error}
+              </div>
+            ) : !meta ? (
+              <div className="flex items-center justify-center h-64 text-xs font-mono text-[#7A776F] dark:text-[#8E95A5]">
+                正在加载 PDF 页面元数据...
+              </div>
+            ) : (
+              <div
+                className={
+                  twoPageSpread
+                    ? 'grid grid-cols-1 lg:grid-cols-2 justify-items-center gap-5 max-w-max mx-auto'
+                    : 'flex flex-col items-center gap-5'
+                }
+              >
+                {meta.pages.map((pageDim, idx) => {
+                  const pageNumber = idx + 1;
+                  const isInBuffer = Math.abs(pageNumber - currentPage) <= VIRTUAL_BUFFER;
+                  return (
+                    <VirtualizedPdfPage
+                      key={`${file.id}-r${file.revision}-p${pageNumber}`}
+                      refCallback={(el) => {
+                        pageRefs.current[pageNumber] = el;
+                      }}
+                      docKey={file.id}
+                      revision={file.revision}
+                      pageNumber={pageNumber}
+                      dimensions={pageDim}
+                      scale={effectiveScale}
+                      extraRotation={viewRotation}
+                      shouldRender={isInBuffer}
+                      tool={tool}
+                      color={activeColor}
+                      strokeWidth={strokeWidth}
+                      opacity={opacity}
+                      annotations={annotations}
+                      activeNoteId={activeNoteId}
+                      onSelectNoteId={setActiveNoteId}
+                      onAddAnnotation={handleAddAnnotation}
+                      onUpdateAnnotation={handleUpdateAnnotation}
+                      onDeleteAnnotation={handleDeleteAnnotation}
+                    />
+                  );
+                })}
+              </div>
+            )}
           </div>
-        ) : !meta ? (
-          <div className="flex items-center justify-center h-64 text-xs font-mono text-[#7A776F] dark:text-[#8E95A5]">
-            正在加载 PDF 页面元数据...
+
+          {/* FLOATING BOTTOM READER CONTROL DOCK (Screenshot 2 Style) */}
+          <div
+            data-testid="pdf-floating-bottom-dock"
+            className="absolute bottom-8 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-20px)]"
+          >
+            {bottomDockExpanded ? (
+              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl border border-[#DDD9CE] dark:border-[#2E3240] bg-[#FAF9F4]/95 dark:bg-[#1B1E26]/95 backdrop-blur-sm shadow-[0_6px_24px_rgba(28,27,24,0.10)] overflow-x-auto">
+                {/* Page Slider */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="text-xs font-mono tabular-nums text-[#3B3934] dark:text-[#D5DAE5] min-w-[12px] text-right">
+                    {currentPage}
+                  </span>
+                  <input
+                    type="range"
+                    aria-label="页面进度滑块"
+                    min={1}
+                    max={Math.max(1, totalPages)}
+                    value={Math.min(currentPage, totalPages)}
+                    onChange={(e) => jumpToPage(Number(e.target.value))}
+                    className="w-16 xl:w-24 h-1.5 rounded-full appearance-none bg-[#E3DFD5] dark:bg-[#2F3444] accent-[#1C1B18] dark:accent-[#ECEEF2] cursor-pointer"
+                  />
+                  <span className="text-xs font-mono tabular-nums text-[#6E6B63] dark:text-[#8E95A5] min-w-[12px]">
+                    {totalPages}
+                  </span>
+                </div>
+
+                <span className="h-4 w-px bg-[#E2DED4] dark:bg-[#2E3240] shrink-0" aria-hidden="true" />
+
+                {/* Single / Two-Page Spread Toggle */}
+                <button
+                  type="button"
+                  aria-pressed={twoPageSpread}
+                  aria-label="切换双页对开视图"
+                  title={twoPageSpread ? '切换为单页连续视图' : '切换为双页并排视图'}
+                  onClick={() => setTwoPageSpread((v) => !v)}
+                  className={`p-1 rounded-lg border transition-colors shrink-0 ${
+                    twoPageSpread
+                      ? 'bg-[#FAF9F5] dark:bg-[#242936] border-[#2B6E5C] dark:border-[#6EE7B7] text-[#2B6E5C] dark:text-[#6EE7B7]'
+                      : 'border-[#DFDBD0] dark:border-[#2E3240] text-[#4E4B44] dark:text-[#AEB5C4] hover:bg-[#EFECE4] dark:hover:bg-[#252936]'
+                  }`}
+                >
+                  <Columns2 className="w-3.5 h-3.5" />
+                </button>
+
+                {/* Prev / Next Page Group */}
+                <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-[#EFECE4] dark:bg-[#242834] shrink-0">
+                  <button
+                    type="button"
+                    disabled={currentPage <= 1}
+                    onClick={() => jumpToPage(currentPage - 1)}
+                    aria-label="上一页"
+                    title="上一页"
+                    className="p-1 rounded-lg text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342] disabled:opacity-35 transition-colors"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    disabled={currentPage >= totalPages}
+                    onClick={() => jumpToPage(currentPage + 1)}
+                    aria-label="下一页"
+                    title="下一页"
+                    className="p-1 rounded-lg text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342] disabled:opacity-35 transition-colors"
+                  >
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Zoom Group */}
+                <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-[#EFECE4] dark:bg-[#242834] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => updateZoom(zoom - 0.15)}
+                    aria-label="缩小"
+                    title="缩小"
+                    className="p-1 rounded-lg text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342] transition-colors"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <span
+                    data-testid="pdf-zoom-label"
+                    className="text-[11.5px] font-mono tabular-nums text-[#252420] dark:text-[#ECEEF2] w-10 text-center select-none"
+                  >
+                    {Math.round(zoom * 100)} %
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => updateZoom(zoom + 0.15)}
+                    aria-label="放大"
+                    title="放大"
+                    className="p-1 rounded-lg text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342] transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Fit Width / Fit Page Group */}
+                <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-[#EFECE4] dark:bg-[#242834] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => updateZoom(1)}
+                    aria-label="适合宽度"
+                    title="适合窗口宽度 (100%)"
+                    className="p-1 rounded-lg text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342] transition-colors"
+                  >
+                    <MoveHorizontal className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleFitPage}
+                    aria-label="适合整页"
+                    title="适合整页高度"
+                    className="p-1 rounded-lg text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342] transition-colors"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Hand Pan / Read Aloud TTS / Rotate View Group */}
+                <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-[#EFECE4] dark:bg-[#242834] shrink-0">
+                  <button
+                    type="button"
+                    aria-pressed={tool === 'hand'}
+                    aria-label="抓手拖动页面"
+                    title={tool === 'hand' ? '退出抓手拖动' : '抓手拖动浏览'}
+                    onClick={() =>
+                      setTool((prev) => (prev === 'hand' ? 'select' : 'hand'))
+                    }
+                    className={`p-1 rounded-lg transition-colors ${
+                      tool === 'hand'
+                        ? 'bg-white dark:bg-[#1B1E26] text-[#2B6E5C] dark:text-[#6EE7B7] shadow-2xs'
+                        : 'text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342]'
+                    }`}
+                  >
+                    <Hand className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={isSpeaking}
+                    aria-label={isSpeaking ? '停止语音朗读' : '朗读当前页'}
+                    title={isSpeaking ? '停止朗读' : '语音朗读当前页'}
+                    onClick={handleToggleReadAloud}
+                    className={`p-1 rounded-lg transition-colors ${
+                      isSpeaking
+                        ? 'bg-white dark:bg-[#1B1E26] text-[#2B6E5C] dark:text-[#6EE7B7] shadow-2xs'
+                        : 'text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342]'
+                    }`}
+                  >
+                    {isSpeaking ? (
+                      <VolumeX className="w-3.5 h-3.5" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setViewRotation((r) => (r + 90) % 360)}
+                    aria-label="顺时针旋转视图 90°"
+                    title="顺时针旋转阅读视图 90°"
+                    className="p-1 rounded-lg text-[#4E4B44] dark:text-[#B4BAC8] hover:bg-white/70 dark:hover:bg-[#2E3342] transition-colors"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                {/* Collapse Bottom Control Dock */}
+                <button
+                  type="button"
+                  onClick={() => setBottomDockExpanded(false)}
+                  aria-label="收起底部控制栏"
+                  title="收起底部控制栏"
+                  className="p-1 rounded-lg text-[#6E6B63] dark:text-[#8E95A5] hover:bg-[#EFECE4] dark:hover:bg-[#252936] transition-colors shrink-0"
+                >
+                  <ChevronDown className="w-4 h-4" />
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setBottomDockExpanded(true)}
+                aria-label="展开底部控制栏"
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-[#DDD9CE] dark:border-[#2E3240] bg-[#FAF9F4]/95 dark:bg-[#1B1E26]/95 shadow-md text-xs font-mono tabular-nums text-[#4E4B44] dark:text-[#C5CBD8] hover:text-[#1C1B18] dark:hover:text-white transition-colors"
+              >
+                <ChevronUp className="w-3.5 h-3.5" />
+                <span>
+                  {currentPage} / {totalPages} · {Math.round(zoom * 100)}%
+                </span>
+              </button>
+            )}
           </div>
-        ) : (
-          <div className="flex flex-col items-center gap-5 pb-12">
-            {meta.pages.map((pageDim, idx) => {
-              const pageNumber = idx + 1;
-              const isInBuffer = Math.abs(pageNumber - currentPage) <= VIRTUAL_BUFFER;
-              return (
-                <VirtualizedPdfPage
-                  key={`${file.id}-r${file.revision}-p${pageNumber}`}
-                  refCallback={(el) => {
-                    pageRefs.current[pageNumber] = el;
-                  }}
-                  docKey={file.id}
-                  revision={file.revision}
-                  pageNumber={pageNumber}
-                  dimensions={pageDim}
-                  scale={effectiveScale}
-                  shouldRender={isInBuffer}
-                />
-              );
-            })}
+
+          {/* Subtle Bottom PDF Info Strip (Screenshot 2 Style: PDF · Size · Pages · Paper | Page X of Y · Read %) */}
+          <div
+            data-testid="pdf-info-strip"
+            className="h-6 px-3 border-t border-[#DEDAD0] dark:border-[#242731] bg-[#F5F3EC] dark:bg-[#16181D] text-[11px] font-mono tabular-nums text-[#6E6B63] dark:text-[#8E95A5] flex items-center justify-between gap-3 shrink-0"
+          >
+            <span className="truncate">
+              PDF · {fileSizeLabel} · {totalPages} 页 · {paperSizeLabel}
+            </span>
+            <span className="whitespace-nowrap shrink-0">
+              第 {currentPage} 页，共 {totalPages} 页 · 已读 {readPercent} %
+            </span>
           </div>
+        </div>
+
+        {/* Collapsible Annotations Digest Drawer */}
+        {showAnnotationsList && (
+          <aside
+            aria-label="PDF 批注列表"
+            className="w-[244px] shrink-0 h-full border-l border-[#DFDCD2] dark:border-[#242731] bg-[#FAF9F5] dark:bg-[#16181D] flex flex-col"
+          >
+            <div className="px-3 py-2 border-b border-[#E5E2D9] dark:border-[#242731] flex items-center justify-between">
+              <span className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEEF2]">
+                全部批注 ({annotations.length})
+              </span>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleExportDigestMarkdown}
+                  title="将全部高亮与评注导出为 Markdown 笔记"
+                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded text-[#2B6E5C] dark:text-[#6EE7B7] hover:bg-[#2B6E5C]/10 whitespace-nowrap"
+                >
+                  <FileOutput className="w-3 h-3" />
+                  <span>导出笔记</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAnnotationsList(false)}
+                  aria-label="关闭批注列表"
+                  className="p-1 rounded text-[#6E6B63] dark:text-[#8E95A5] hover:bg-[#ECEAE2] dark:hover:bg-[#232631]"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2">
+              {annotations.length === 0 ? (
+                <p className="px-1 py-6 text-xs text-[#8A867D] dark:text-[#747B8C] leading-relaxed">
+                  尚未添加批注。可使用上方悬浮工具栏绘制画笔、高亮、箭头、图形、文字与评注，或在「选择」模式下直接划词高亮。
+                </p>
+              ) : (
+                [...annotations]
+                  .sort((a, b) => a.pageNumber - b.pageNumber || a.createdAt - b.createdAt)
+                  .map((ann) => {
+                    const kindLabelMap: Record<PdfAnnotation['kind'], string> = {
+                      highlight: '高亮',
+                      underline: '下划线',
+                      pen: '画笔',
+                      line: '直线',
+                      arrow: '箭头',
+                      rect: '矩形',
+                      filledRect: '色块',
+                      ellipse: '椭圆',
+                      note: '评注',
+                      text: '文字',
+                    };
+                    return (
+                      <div
+                        key={ann.id}
+                        className="rounded-lg border border-[#E5E2D9] dark:border-[#262A35] bg-white dark:bg-[#1B1E26] p-2.5 space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-2 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              jumpToPage(ann.pageNumber);
+                              if (
+                                ann.kind === 'note' ||
+                                ann.kind === 'text' ||
+                                ann.kind === 'highlight' ||
+                                ann.kind === 'underline'
+                              ) {
+                                setActiveNoteId(ann.id);
+                              }
+                            }}
+                            className="inline-flex items-center gap-1.5 text-[#5C5952] dark:text-[#9CA3B4] hover:text-[#2B6E5C] dark:hover:text-[#6EE7B7] font-mono tabular-nums"
+                          >
+                            <span
+                              className="w-2 h-2 rounded-full shrink-0"
+                              style={{ backgroundColor: ann.color }}
+                            />
+                            <span>
+                              P{ann.pageNumber} · {kindLabelMap[ann.kind]}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteAnnotation(ann.id)}
+                            aria-label="删除此条批注"
+                            className="p-0.5 text-[#8A867D] hover:text-rose-600"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </div>
+
+                        {(ann.kind === 'highlight' || ann.kind === 'underline') &&
+                          ann.quotedText && (
+                            <p className="text-[11.5px] text-[#5C5952] dark:text-[#AEB5C4] line-clamp-2 italic">
+                              “{ann.quotedText}”
+                            </p>
+                          )}
+
+                        {ann.kind === 'note' || ann.kind === 'text' ? (
+                          <p className="text-xs text-[#1C1B18] dark:text-[#ECEEF2] leading-relaxed break-words">
+                            {ann.content || '（点击前往页面填写内容）'}
+                          </p>
+                        ) : (ann.kind === 'highlight' || ann.kind === 'underline') &&
+                          ann.comment ? (
+                          <p className="text-xs text-[#1C1B18] dark:text-[#ECEEF2] leading-relaxed break-words">
+                            {ann.comment}
+                          </p>
+                        ) : ann.kind === 'pen' ? (
+                          <p className="text-[11px] text-[#8A867D] dark:text-[#747B8C]">
+                            自由手绘轨迹（{ann.points.length} 点）
+                          </p>
+                        ) : null}
+                      </div>
+                    );
+                  })
+              )}
+            </div>
+          </aside>
         )}
       </div>
     </div>
   );
 };
+
+interface DockIconBtnProps {
+  active: boolean;
+  label: string;
+  onClick: () => void;
+  children: React.ReactNode;
+}
+
+const DockIconBtn: React.FC<DockIconBtnProps> = ({ active, label, onClick, children }) => (
+  <button
+    type="button"
+    aria-label={label}
+    aria-pressed={active}
+    title={label}
+    onClick={onClick}
+    className={`w-6 h-6 rounded-lg flex items-center justify-center transition-colors shrink-0 ${
+      active
+        ? 'bg-[#EFECE4] dark:bg-[#272B38] text-[#2B6E5C] dark:text-[#6EE7B7] shadow-2xs'
+        : 'text-[#4E4B44] dark:text-[#A4ABB9] hover:bg-[#F1EEE7] dark:hover:bg-[#232631] hover:text-[#1C1B18] dark:hover:text-white'
+    }`}
+  >
+    {children}
+  </button>
+);
 
 interface VirtualizedPdfPageProps {
   docKey: string;
@@ -398,22 +1719,54 @@ interface VirtualizedPdfPageProps {
   pageNumber: number;
   dimensions: PdfPageDimensions;
   scale: number;
+  extraRotation: number;
   shouldRender: boolean;
+  tool: PdfAnnotationTool;
+  color: string;
+  strokeWidth: number;
+  opacity: number;
+  annotations: PdfAnnotation[];
+  activeNoteId: string | null;
+  onSelectNoteId: (id: string | null) => void;
+  onAddAnnotation: (ann: PdfAnnotation) => void;
+  onUpdateAnnotation: (id: string, patch: Partial<PdfAnnotation>) => void;
+  onDeleteAnnotation: (id: string) => void;
   refCallback: (el: HTMLDivElement | null) => void;
 }
 
 const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
-  ({ docKey, revision, pageNumber, dimensions, scale, shouldRender, refCallback }) => {
+  ({
+    docKey,
+    revision,
+    pageNumber,
+    dimensions,
+    scale,
+    extraRotation,
+    shouldRender,
+    tool,
+    color,
+    strokeWidth,
+    opacity,
+    annotations,
+    activeNoteId,
+    onSelectNoteId,
+    onAddAnnotation,
+    onUpdateAnnotation,
+    onDeleteAnnotation,
+    refCallback,
+  }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const [textSpans, setTextSpans] = useState<PdfTextSpan[]>([]);
 
-    const cssWidth = Math.max(100, Math.floor(dimensions.width * scale));
-    const cssHeight = Math.max(120, Math.floor(dimensions.height * scale));
+    const isQuarter = extraRotation % 180 !== 0;
+    const displayW = isQuarter ? dimensions.height : dimensions.width;
+    const displayH = isQuarter ? dimensions.width : dimensions.height;
+    const cssWidth = Math.max(100, Math.floor(displayW * scale));
+    const cssHeight = Math.max(120, Math.floor(displayH * scale));
 
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!shouldRender) {
-        // Immediately release Canvas backing RAM when page leaves +/-2 viewport buffer
         pdfEngine.clearCanvasMemory(canvas);
         setTextSpans([]);
         return;
@@ -421,11 +1774,18 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
 
       if (!canvas) return;
       const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
-      const renderHandle = pdfEngine.renderPageToCanvas(docKey, pageNumber, canvas, scale, dpr);
+      const renderHandle = pdfEngine.renderPageToCanvas(
+        docKey,
+        pageNumber,
+        canvas,
+        scale,
+        dpr,
+        extraRotation
+      );
 
       let textCancelled = false;
       pdfEngine
-        .getPageTextSpans(docKey, pageNumber, scale)
+        .getPageTextSpans(docKey, pageNumber, scale, extraRotation)
         .then((spans) => {
           if (!textCancelled) setTextSpans(spans);
         })
@@ -442,14 +1802,15 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
         renderHandle.cancel();
         pdfEngine.clearCanvasMemory(canvas);
       };
-    }, [docKey, revision, pageNumber, scale, shouldRender]);
+    }, [docKey, revision, pageNumber, scale, extraRotation, shouldRender]);
 
     return (
       <div
         ref={refCallback}
+        data-testid={`pdf-page-${pageNumber}`}
         data-pdf-page={pageNumber}
         data-rendered={shouldRender ? 'true' : 'false'}
-        className="relative bg-white shadow-sm border border-[#DDDAD0] dark:border-[#2A2D38] shrink-0 overflow-hidden"
+        className="relative bg-white shadow-[0_2px_12px_rgba(28,27,24,0.08)] border border-[#DDD9CE] dark:border-[#2A2D38] shrink-0 overflow-visible"
         style={{ width: `${cssWidth}px`, height: `${cssHeight}px` }}
       >
         <canvas
@@ -459,7 +1820,10 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
         />
 
         {shouldRender && textSpans.length > 0 && (
-          <div className="pdf-text-layer" aria-hidden="false">
+          <div
+            className={`pdf-text-layer ${tool === 'select' ? 'pointer-events-auto' : 'pointer-events-none'}`}
+            aria-hidden="false"
+          >
             {textSpans.map((span, i) => (
               <span
                 key={i}
@@ -475,6 +1839,22 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
               </span>
             ))}
           </div>
+        )}
+
+        {shouldRender && (
+          <PdfAnnotationLayer
+            pageNumber={pageNumber}
+            tool={tool}
+            color={color}
+            strokeWidth={strokeWidth}
+            opacity={opacity}
+            annotations={annotations}
+            activeNoteId={activeNoteId}
+            onSelectNoteId={onSelectNoteId}
+            onAddAnnotation={onAddAnnotation}
+            onUpdateAnnotation={onUpdateAnnotation}
+            onDeleteAnnotation={onDeleteAnnotation}
+          />
         )}
 
         {!shouldRender && (

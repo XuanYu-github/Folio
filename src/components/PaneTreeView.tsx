@@ -1,23 +1,33 @@
 import React, { useRef, useState } from 'react';
 import {
+  BookMarked,
   BookOpen,
   Columns2,
   FileText,
   FolderOpen,
   MoonStar,
   Plus,
+  Presentation,
   Rows2,
+  Table2,
   X,
 } from 'lucide-react';
 import type {
+  DocumentOutlineItem,
+  FileKind,
   LeafPaneNode,
   PaneNode,
+  PdfAnnotation,
   SplitDirection,
   TabViewSnapshot,
   WorkspaceFile,
 } from '../types';
 import { MarkdownEditor } from './MarkdownEditor';
 import { PdfReader } from './PdfReader';
+import { EbookReader } from './EbookReader';
+import { DocxPreviewer } from './DocxPreviewer';
+import { PptxPreviewer } from './PptxPreviewer';
+import { CsvViewer } from './CsvViewer';
 
 interface PaneTreeViewProps {
   node: PaneNode;
@@ -27,6 +37,7 @@ interface PaneTreeViewProps {
   syncScrollState: { sourceTabId: string; ratio: number; seq: number } | null;
   headingScrollRequest: { fileId: string; headingId: string; seq: number } | null;
   pdfJumpRequest: { fileId: string; page: number; seq: number } | null;
+  documentSectionRequest: { fileId: string; targetIndex: number; seq: number } | null;
   onFocusPane: (paneId: string) => void;
   onSelectTab: (paneId: string, tabId: string) => void;
   onCloseTab: (paneId: string, tabId: string) => void;
@@ -44,10 +55,57 @@ interface PaneTreeViewProps {
   onSaveFile: (fileId: string) => void;
   onPdfLoaded: (fileId: string, pageCount: number) => void;
   onApplyEditedPdf: (fileId: string, nextBytes: Uint8Array, pageCount: number) => void;
+  onUpdateAnnotations: (fileId: string, annotations: PdfAnnotation[]) => void;
+  onExportAnnotationsNote: (title: string, markdown: string) => void;
   onOpenExtractedPdf: (name: string, bytes: Uint8Array) => void;
+  onOutlineReady: (fileId: string, outline: DocumentOutlineItem[]) => void;
   onOpenLocalFilesInPane: (paneId: string) => void;
   onCreateNewMarkdownInPane: (paneId: string) => void;
   onNotify: (message: string) => void;
+}
+
+function renderTabKindIcon(kind: FileKind, isHibernated: boolean): React.ReactNode {
+  const muted = isHibernated ? 'text-[#9A968D] dark:text-[#636B7C]' : '';
+  switch (kind) {
+    case 'pdf':
+      return (
+        <BookOpen
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#3B5BDB] dark:text-[#7C9BFF]'}`}
+        />
+      );
+    case 'epub':
+    case 'fb2':
+    case 'txt':
+      return (
+        <BookMarked
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#2B6E5C] dark:text-[#6EE7B7]'}`}
+        />
+      );
+    case 'docx':
+      return (
+        <FileText
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#2563EB] dark:text-[#60A5FA]'}`}
+        />
+      );
+    case 'pptx':
+      return (
+        <Presentation
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#C2410C] dark:text-[#FB923C]'}`}
+        />
+      );
+    case 'csv':
+      return (
+        <Table2
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#0F766E] dark:text-[#2DD4BF]'}`}
+        />
+      );
+    default:
+      return (
+        <FileText
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#7A776F] dark:text-[#8E95A5]'}`}
+        />
+      );
+  }
 }
 
 export const PaneTreeView: React.FC<PaneTreeViewProps> = (props) => {
@@ -129,6 +187,7 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
   syncScrollState,
   headingScrollRequest,
   pdfJumpRequest,
+  documentSectionRequest,
   onFocusPane,
   onSelectTab,
   onCloseTab,
@@ -140,7 +199,10 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
   onSaveFile,
   onPdfLoaded,
   onApplyEditedPdf,
+  onUpdateAnnotations,
+  onExportAnnotationsNote,
   onOpenExtractedPdf,
+  onOutlineReady,
   onOpenLocalFilesInPane,
   onCreateNewMarkdownInPane,
   onNotify,
@@ -166,19 +228,26 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
 
   const externalSyncForActiveTab =
     activeTab && syncScrollState && syncScrollState.sourceTabId !== activeTab.id
-      ? { ratio: syncScrollState.ratio, seq: syncScrollState.seq }
+      ? syncScrollState
       : null;
 
   const headingReqForActive =
     activeFile &&
     headingScrollRequest &&
     headingScrollRequest.fileId === activeFile.id
-      ? { headingId: headingScrollRequest.headingId, seq: headingScrollRequest.seq }
+      ? headingScrollRequest
       : null;
 
   const pdfJumpForActive =
     activeFile && pdfJumpRequest && pdfJumpRequest.fileId === activeFile.id
-      ? { page: pdfJumpRequest.page, seq: pdfJumpRequest.seq }
+      ? pdfJumpRequest
+      : null;
+
+  const docSectionForActive =
+    activeFile &&
+    documentSectionRequest &&
+    documentSectionRequest.fileId === activeFile.id
+      ? documentSectionRequest
       : null;
 
   return (
@@ -268,17 +337,7 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
                   }}
                   className="flex items-center gap-1.5 min-w-0 flex-1 text-left focus:outline-none"
                 >
-                  {tab.kind === 'pdf' ? (
-                    <BookOpen
-                      className={`w-3.5 h-3.5 shrink-0 ${
-                        isHibernated
-                          ? 'text-[#9A968D] dark:text-[#636B7C]'
-                          : 'text-[#3B5BDB] dark:text-[#7C9BFF]'
-                      }`}
-                    />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5 shrink-0 text-[#7A776F] dark:text-[#8E95A5]" />
-                  )}
+                  {renderTabKindIcon(tab.kind, isHibernated)}
 
                   <span className={`truncate ${isHibernated ? 'opacity-65 italic' : ''}`}>
                     {tab.title}
@@ -318,11 +377,6 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
 
         {/* Pane Split Controls */}
         <div className="flex items-center gap-0.5 pl-1.5 shrink-0">
-          {isFocused && (
-            <span className="hidden xl:inline text-[11px] text-[#3B5BDB] dark:text-[#7C9BFF] pr-1.5 whitespace-nowrap">
-              当前聚焦
-            </span>
-          )}
           <button
             type="button"
             disabled={lockPaneOrder}
@@ -360,7 +414,7 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
               此窗格暂无打开的文档
             </p>
             <p className="text-xs text-[#7A776F] dark:text-[#848B9B] mt-1.5 max-w-xs leading-relaxed">
-              从左侧边栏点击文件、将本地 .pdf / .md 拖入窗口，或直接在此窗格新建笔记。
+              从左侧边栏选择文档，或拖入 PDF、Markdown、EPUB、DOCX、PPTX、CSV 等本地文件。
             </p>
             <div className="flex items-center gap-2.5 mt-5">
               <button
@@ -419,7 +473,7 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
             onUpdateSnapshot={onUpdateSnapshot}
             onEmitSyncScroll={onEmitSyncScroll}
           />
-        ) : (
+        ) : activeFile.kind === 'pdf' ? (
           <PdfReader
             key={`${activeTab.id}-${activeFile.revision}`}
             file={activeFile}
@@ -431,8 +485,52 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
             onEmitSyncScroll={onEmitSyncScroll}
             onPdfLoaded={onPdfLoaded}
             onApplyEditedPdf={onApplyEditedPdf}
+            onUpdateAnnotations={onUpdateAnnotations}
+            onExportAnnotationsNote={onExportAnnotationsNote}
             onOpenExtractedPdf={onOpenExtractedPdf}
             onSavePdf={onSaveFile}
+            onNotify={onNotify}
+          />
+        ) : activeFile.kind === 'epub' ||
+          activeFile.kind === 'fb2' ||
+          activeFile.kind === 'txt' ? (
+          <EbookReader
+            key={`${activeTab.id}-${activeFile.revision}`}
+            file={activeFile}
+            tabId={activeTab.id}
+            snapshot={activeTab.viewSnapshot}
+            externalScrollRatio={externalSyncForActiveTab}
+            jumpToSectionRequest={docSectionForActive}
+            onUpdateSnapshot={onUpdateSnapshot}
+            onEmitSyncScroll={onEmitSyncScroll}
+            onOutlineReady={onOutlineReady}
+          />
+        ) : activeFile.kind === 'docx' ? (
+          <DocxPreviewer
+            key={`${activeTab.id}-${activeFile.revision}`}
+            file={activeFile}
+            tabId={activeTab.id}
+            snapshot={activeTab.viewSnapshot}
+            externalScrollRatio={externalSyncForActiveTab}
+            jumpToSectionRequest={docSectionForActive}
+            onUpdateSnapshot={onUpdateSnapshot}
+            onEmitSyncScroll={onEmitSyncScroll}
+            onOutlineReady={onOutlineReady}
+          />
+        ) : activeFile.kind === 'pptx' ? (
+          <PptxPreviewer
+            key={`${activeTab.id}-${activeFile.revision}`}
+            file={activeFile}
+            tabId={activeTab.id}
+            snapshot={activeTab.viewSnapshot}
+            jumpToSectionRequest={docSectionForActive}
+            onUpdateSnapshot={onUpdateSnapshot}
+            onOutlineReady={onOutlineReady}
+          />
+        ) : (
+          <CsvViewer
+            key={`${activeTab.id}-${activeFile.revision}`}
+            file={activeFile}
             onNotify={onNotify}
           />
         )}

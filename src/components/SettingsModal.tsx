@@ -1,5 +1,5 @@
 import React from 'react';
-import { X } from 'lucide-react';
+import { Moon, Sun, X } from 'lucide-react';
 import type { WorkbenchSettings } from '../types';
 
 interface SettingsModalProps {
@@ -30,10 +30,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-lg border border-[#E2DFD7] dark:border-[#2C303C] bg-white dark:bg-[#181A20] shadow-xl overflow-hidden"
+        className="w-full max-w-md rounded-lg border border-[#E2DFD7] dark:border-[#2C303C] bg-white dark:bg-[#181A20] shadow-xl overflow-hidden flex flex-col max-h-[85vh]"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#E7E5DE] dark:border-[#262A35]">
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#E7E5DE] dark:border-[#262A35] shrink-0">
           <h2 className="text-sm font-semibold text-[#1C1B18] dark:text-[#ECEEF2]">
             工作台设置
           </h2>
@@ -47,8 +47,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </button>
         </div>
 
-        <div className="p-5 space-y-5">
+        <div className="p-5 space-y-5 overflow-y-auto">
+          {/* 外观主题 */}
           <div>
+            <h3 className="text-xs font-semibold text-[#3B3934] dark:text-[#D5DAE5] mb-2">
+              外观主题
+            </h3>
+            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="外观主题">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={settings.theme === 'light'}
+                onClick={() => onUpdateSettings({ theme: 'light' })}
+                className={`flex items-center justify-center gap-2 px-3 py-2 rounded-md border text-xs font-medium transition-colors ${
+                  settings.theme === 'light'
+                    ? 'border-[#3B5BDB] bg-[#3B5BDB]/8 text-[#3B5BDB]'
+                    : 'border-[#E5E3DC] dark:border-[#262A35] text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#FAF9F6] dark:hover:bg-[#1E212B]'
+                }`}
+              >
+                <Sun className="w-3.5 h-3.5" />
+                <span>浅色模式</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={settings.theme === 'dark'}
+                onClick={() => onUpdateSettings({ theme: 'dark' })}
+                className={`flex items-center justify-center gap-2 px-3 py-2 rounded-md border text-xs font-medium transition-colors ${
+                  settings.theme === 'dark'
+                    ? 'border-[#6C8CFF] bg-[#6C8CFF]/15 text-[#8DA8FF]'
+                    : 'border-[#E5E3DC] dark:border-[#262A35] text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#FAF9F6] dark:hover:bg-[#1E212B]'
+                }`}
+              >
+                <Moon className="w-3.5 h-3.5" />
+                <span>深色模式</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="pt-4 border-t border-[#ECEAE3] dark:border-[#242833]">
             <h3 className="text-xs font-semibold text-[#3B3934] dark:text-[#D5DAE5] mb-1">
               后台标签页自动休眠时间
             </h3>
@@ -111,36 +148,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <span
                   className={`block w-3.5 h-3.5 rounded-full bg-white transition-transform ${
                     settings.lockPaneOrder ? 'translate-x-4.5' : 'translate-x-1'
-                  }`}
-                />
-              </button>
-            </div>
-
-            <div className="flex items-center justify-between">
-              <div>
-                <div className="text-xs font-medium text-[#1C1B18] dark:text-[#ECEEF2]">
-                  双窗格同步滚动
-                </div>
-                <div className="text-[11px] text-[#7A776F] dark:text-[#8E95A5]">
-                  按阅读进度比例同步滚动相邻窗格文档
-                </div>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={settings.syncScroll}
-                onClick={() =>
-                  onUpdateSettings({ syncScroll: !settings.syncScroll })
-                }
-                className={`relative w-9 h-5 rounded-full transition-colors ${
-                  settings.syncScroll
-                    ? 'bg-[#3B5BDB] dark:bg-[#6C8CFF]'
-                    : 'bg-[#D8D5CC] dark:bg-[#323646]'
-                }`}
-              >
-                <span
-                  className={`block w-3.5 h-3.5 rounded-full bg-white transition-transform ${
-                    settings.syncScroll ? 'translate-x-4.5' : 'translate-x-1'
                   }`}
                 />
               </button>

@@ -1,4 +1,14 @@
-export type FileKind = 'pdf' | 'markdown';
+export type FileKind =
+  | 'pdf'
+  | 'markdown'
+  | 'epub'
+  | 'fb2'
+  | 'txt'
+  | 'docx'
+  | 'pptx'
+  | 'csv';
+
+export type AnnotationDockPosition = 'top' | 'bottom' | 'left' | 'right';
 
 export type SidebarTab = 'files' | 'outline' | 'thumbnails';
 
@@ -29,6 +39,106 @@ export interface TabViewSnapshot {
   isPageEditorOpen?: boolean;
 }
 
+export type PdfAnnotationTool =
+  | 'select'
+  | 'hand'
+  | 'pen'
+  | 'highlight'
+  | 'underline'
+  | 'line'
+  | 'arrow'
+  | 'rect'
+  | 'filledRect'
+  | 'ellipse'
+  | 'text'
+  | 'note'
+  | 'eraser';
+
+export interface NormalizedRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface NormalizedPoint {
+  x: number;
+  y: number;
+}
+
+export interface PdfHighlightAnnotation {
+  id: string;
+  kind: 'highlight' | 'underline';
+  pageNumber: number;
+  rects: NormalizedRect[];
+  color: string;
+  opacity?: number;
+  quotedText?: string;
+  comment?: string;
+  createdAt: number;
+}
+
+export interface PdfPenAnnotation {
+  id: string;
+  kind: 'pen';
+  pageNumber: number;
+  points: NormalizedPoint[];
+  color: string;
+  strokeWidth: number;
+  opacity?: number;
+  createdAt: number;
+}
+
+export interface PdfShapeAnnotation {
+  id: string;
+  kind: 'line' | 'arrow' | 'rect' | 'filledRect' | 'ellipse';
+  pageNumber: number;
+  start: NormalizedPoint;
+  end: NormalizedPoint;
+  color: string;
+  strokeWidth: number;
+  opacity?: number;
+  createdAt: number;
+}
+
+export interface PdfNoteAnnotation {
+  id: string;
+  kind: 'note';
+  pageNumber: number;
+  x: number;
+  y: number;
+  color: string;
+  content: string;
+  createdAt: number;
+}
+
+export interface PdfFreeTextAnnotation {
+  id: string;
+  kind: 'text';
+  pageNumber: number;
+  x: number;
+  y: number;
+  color: string;
+  content: string;
+  fontSize: number;
+  createdAt: number;
+}
+
+export type PdfAnnotation =
+  | PdfHighlightAnnotation
+  | PdfPenAnnotation
+  | PdfShapeAnnotation
+  | PdfNoteAnnotation
+  | PdfFreeTextAnnotation;
+
+export interface DocumentOutlineItem {
+  id: string;
+  title: string;
+  /** 1-based chapter/slide/heading index */
+  targetIndex: number;
+  level: number;
+}
+
 /**
  * Decoupled document handle stored in memory / backed by FileSystemFileHandle
  * (or Tauri v2 path handle when migrated to desktop).
@@ -41,8 +151,14 @@ export interface WorkspaceFile {
   markdownContent?: string;
   /** Present for PDF files */
   pdfBytes?: Uint8Array;
+  /** Present for binary multi-format documents (EPUB, DOCX, PPTX) */
+  rawBytes?: Uint8Array;
+  /** Present for text-based multi-format documents (FB2, TXT, CSV/TSV) */
+  textContent?: string;
   /** Total page count for PDFs once loaded */
   pdfPageCount?: number;
+  /** PDF highlights, underlines, freehand ink, shapes, sticky notes, and text callouts */
+  annotations?: PdfAnnotation[];
   /** Optional Web File System Access API handle for direct local save */
   fileHandle?: FileSystemFileHandle;
   /** Optional Tauri native path for future desktop adapter */
@@ -92,6 +208,19 @@ export interface MarkdownHeading {
   text: string;
   blockIndex: number;
   lineNumber: number;
+}
+
+export interface PdfOutlineItem {
+  id: string;
+  title: string;
+  /** 1-based target page number, or null if bookmark has no page destination */
+  pageNumber: number | null;
+  items: PdfOutlineItem[];
+}
+
+export interface PdfOutlineResult {
+  source: 'embedded' | 'extracted' | 'none';
+  items: PdfOutlineItem[];
 }
 
 export interface PdfPageDescriptor {

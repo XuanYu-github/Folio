@@ -1,7 +1,28 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
-import type { CropBoxRect, PdfPageDescriptor } from '../types';
+import {
+  PDFArray,
+  PDFDocument,
+  PDFHexString,
+  PDFName,
+  PDFNumber,
+  StandardFonts,
+  degrees,
+  rgb,
+} from 'pdf-lib';
+import type {
+  CropBoxRect,
+  PdfAnnotation,
+  PdfOutlineItem,
+  PdfOutlineResult,
+  PdfPageDescriptor,
+} from '../types';
+import { buildFallbackOutlineFromPageLines } from '../utils/pdfOutlineUtils';
+import {
+  computeArrowHeadPoints,
+  hexToRgbNormalized,
+  normalizeBoxFromPoints,
+} from '../utils/pdfAnnotations';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -45,9 +66,20 @@ export interface IPdfEngine {
     pageNumber: number,
     canvas: HTMLCanvasElement,
     scale: number,
-    dpr: number
+    dpr: number,
+    extraRotation?: number
   ): { promise: Promise<void>; cancel: () => void };
-  getPageTextSpans(docKey: string, pageNumber: number, scale: number): Promise<PdfTextSpan[]>;
+  getPageTextSpans(
+    docKey: string,
+    pageNumber: number,
+    scale: number,
+    extraRotation?: number
+  ): Promise<PdfTextSpan[]>;
+  searchDocumentText(
+    docKey: string,
+    query: string
+  ): Promise<Array<{ pageNumber: number; matchCount: number; snippet: string }>>;
+  getDocumentOutline(docKey: string): Promise<PdfOutlineResult>;
   renderThumbnailDataUrl(
     docKey: string,
     pageNumber: number,
@@ -65,6 +97,7 @@ export interface IPdfEngine {
     descriptors: PdfPageDescriptor[]
   ): Promise<Uint8Array>;
   mergePdfs(pdfBytesList: Uint8Array[]): Promise<Uint8Array>;
+  bakeAnnotationsIntoPdf(bytes: Uint8Array, annotations: PdfAnnotation[]): Promise<Uint8Array>;
   generateSamplePdf(): Promise<Uint8Array>;
 }
 
@@ -163,7 +196,8 @@ class WebPdfEngine implements IPdfEngine {
     pageNumber: number,
     canvas: HTMLCanvasElement,
     scale: number,
-    dpr: number
+    dpr: number,
+    extraRotation = 0
   ): { promise: Promise<void>; cancel: () => void } {
     let cancelled = false;
     let activeRenderTask: pdfjsLib.RenderTask | null = null;
@@ -179,7 +213,8 @@ class WebPdfEngine implements IPdfEngine {
       }
 
       const safeDpr = Math.min(Math.max(dpr || 1, 1), 2.5);
-      const viewport = page.getViewport({ scale });
+      const totalRotation = (page.rotate + extraRotation + 360) % 360;
+      const viewport = page.getViewport({ scale, rotation: totalRotation });
       const outputWidth = Math.max(1, Math.floor(viewport.width * safeDpr));
       const outputHeight = Math.max(1, Math.floor(viewport.height * safeDpr));
 
@@ -234,14 +269,16 @@ class WebPdfEngine implements IPdfEngine {
   async getPageTextSpans(
     docKey: string,
     pageNumber: number,
-    scale: number
+    scale: number,
+    extraRotation = 0
   ): Promise<PdfTextSpan[]> {
     const entry = this.docCache.get(docKey);
     if (!entry) return [];
 
     const page = await entry.proxy.getPage(pageNumber);
     try {
-      const viewport = page.getViewport({ scale });
+      const totalRotation = (page.rotate + extraRotation + 360) % 360;
+      const viewport = page.getViewport({ scale, rotation: totalRotation });
       const textContent = await page.getTextContent();
       const spans: PdfTextSpan[] = [];
 
@@ -267,6 +304,147 @@ class WebPdfEngine implements IPdfEngine {
     } finally {
       page.cleanup();
     }
+  }
+
+  async searchDocumentText(
+    docKey: string,
+    query: string
+  ): Promise<Array<{ pageNumber: number; matchCount: number; snippet: string }>> {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) return [];
+    const entry = this.docCache.get(docKey);
+    if (!entry) return [];
+
+    const results: Array<{ pageNumber: number; matchCount: number; snippet: string }> = [];
+    for (let p = 1; p <= entry.proxy.numPages; p += 1) {
+      const page = await entry.proxy.getPage(p);
+      try {
+        const tc = await page.getTextContent();
+        const fullText = tc.items
+          .map((item) => ('str' in item ? item.str : ''))
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const lower = fullText.toLowerCase();
+        let idx = lower.indexOf(trimmed);
+        if (idx === -1) continue;
+
+        let matchCount = 0;
+        let searchFrom = 0;
+        while ((searchFrom = lower.indexOf(trimmed, searchFrom)) !== -1) {
+          matchCount += 1;
+          searchFrom += trimmed.length;
+        }
+        const start = Math.max(0, idx - 24);
+        const end = Math.min(fullText.length, idx + trimmed.length + 36);
+        const snippet =
+          (start > 0 ? '…' : '') +
+          fullText.slice(start, end) +
+          (end < fullText.length ? '…' : '');
+        results.push({ pageNumber: p, matchCount, snippet });
+      } finally {
+        page.cleanup();
+      }
+    }
+    return results;
+  }
+
+  async getDocumentOutline(docKey: string): Promise<PdfOutlineResult> {
+    const entry = this.docCache.get(docKey);
+    if (!entry) return { source: 'none', items: [] };
+
+    const { proxy } = entry;
+    let idSeq = 1;
+
+    const resolveDestToPage = async (dest: unknown): Promise<number | null> => {
+      try {
+        let destArray: unknown = dest;
+        if (typeof dest === 'string') {
+          destArray = await proxy.getDestination(dest);
+        }
+        if (Array.isArray(destArray) && destArray.length > 0) {
+          const ref = destArray[0];
+          if (typeof ref === 'number') {
+            return ref + 1;
+          }
+          if (ref && typeof ref === 'object') {
+            const pageIdx = await proxy.getPageIndex(ref as Parameters<typeof proxy.getPageIndex>[0]);
+            return pageIdx + 1;
+          }
+        }
+      } catch {
+        // Ignore unresolvable bookmark destination
+      }
+      return null;
+    };
+
+    const rawOutline = await proxy.getOutline();
+    if (rawOutline && rawOutline.length > 0) {
+      const convertItems = async (
+        list: NonNullable<typeof rawOutline>
+      ): Promise<PdfOutlineItem[]> => {
+        const mapped: PdfOutlineItem[] = [];
+        for (const node of list) {
+          const pageNumber = node.dest ? await resolveDestToPage(node.dest) : null;
+          const children =
+            node.items && node.items.length > 0 ? await convertItems(node.items) : [];
+          mapped.push({
+            id: `pdf-bm-${idSeq++}`,
+            title: (node.title || '未命名书签').trim(),
+            pageNumber,
+            items: children,
+          });
+        }
+        return mapped;
+      };
+
+      const items = await convertItems(rawOutline);
+      if (items.length > 0) {
+        return { source: 'embedded', items };
+      }
+    }
+
+    // Fallback: extract prominent headings by font size for PDFs without embedded bookmarks
+    const maxScanPages = Math.min(proxy.numPages, 60);
+    const pageCandidates: Array<{
+      pageNumber: number;
+      lines: Array<{ text: string; fontSize: number }>;
+    }> = [];
+
+    for (let p = 1; p <= maxScanPages; p += 1) {
+      const page = await proxy.getPage(p);
+      try {
+        const tc = await page.getTextContent();
+        const lineBuckets = new Map<number, { parts: string[]; maxFont: number }>();
+        for (const item of tc.items) {
+          if (!('str' in item) || !item.str.trim()) continue;
+          const yKey = Math.round(item.transform[5] / 4) * 4;
+          const fontSize = Math.hypot(item.transform[0], item.transform[1]) || 10;
+          const existing = lineBuckets.get(yKey);
+          if (existing) {
+            existing.parts.push(item.str);
+            existing.maxFont = Math.max(existing.maxFont, fontSize);
+          } else {
+            lineBuckets.set(yKey, { parts: [item.str], maxFont: fontSize });
+          }
+        }
+        const sortedLines = [...lineBuckets.entries()]
+          .sort((a, b) => b[0] - a[0])
+          .map(([, val]) => ({
+            text: val.parts.join(' ').replace(/\s+/g, ' ').trim(),
+            fontSize: val.maxFont,
+          }));
+        pageCandidates.push({ pageNumber: p, lines: sortedLines });
+      } finally {
+        page.cleanup();
+      }
+    }
+
+    const fallbackItems = buildFallbackOutlineFromPageLines(pageCandidates);
+    return {
+      source: fallbackItems.length > 0 ? 'extracted' : 'none',
+      items: fallbackItems,
+    };
   }
 
   async renderThumbnailDataUrl(
@@ -396,6 +574,126 @@ class WebPdfEngine implements IPdfEngine {
       }
     }
     return outDoc.save();
+  }
+
+  async bakeAnnotationsIntoPdf(
+    bytes: Uint8Array,
+    annotations: PdfAnnotation[]
+  ): Promise<Uint8Array> {
+    if (annotations.length === 0) return bytes;
+    const doc = await PDFDocument.load(bytes);
+    const pages = doc.getPages();
+    const font = await doc.embedFont(StandardFonts.Helvetica);
+
+    for (const ann of annotations) {
+      const page = pages[ann.pageNumber - 1];
+      if (!page) continue;
+      const { width: pw, height: ph } = page.getSize();
+      const { r, g, b } = hexToRgbNormalized(ann.color);
+      const color = rgb(r, g, b);
+
+      if (ann.kind === 'highlight') {
+        for (const rect of ann.rects) {
+          page.drawRectangle({
+            x: rect.x * pw,
+            y: (1 - rect.y - rect.height) * ph,
+            width: rect.width * pw,
+            height: rect.height * ph,
+            color,
+            opacity: 0.34,
+          });
+        }
+      } else if (ann.kind === 'underline') {
+        for (const rect of ann.rects) {
+          const lineY = (1 - rect.y - rect.height) * ph;
+          page.drawLine({
+            start: { x: rect.x * pw, y: lineY },
+            end: { x: (rect.x + rect.width) * pw, y: lineY },
+            thickness: 1.6,
+            color,
+            opacity: 0.9,
+          });
+        }
+      } else if (ann.kind === 'pen') {
+        const opacity = ann.opacity ?? 0.9;
+        for (let i = 0; i < ann.points.length - 1; i += 1) {
+          const a = ann.points[i];
+          const bPt = ann.points[i + 1];
+          page.drawLine({
+            start: { x: a.x * pw, y: (1 - a.y) * ph },
+            end: { x: bPt.x * pw, y: (1 - bPt.y) * ph },
+            thickness: Math.max(1, ann.strokeWidth * 0.75),
+            color,
+            opacity,
+          });
+        }
+      } else if (ann.kind === 'line' || ann.kind === 'arrow') {
+        const opacity = ann.opacity ?? 0.92;
+        const thickness = Math.max(1, ann.strokeWidth * 0.75);
+        const startPt = { x: ann.start.x * pw, y: (1 - ann.start.y) * ph };
+        const endPt = { x: ann.end.x * pw, y: (1 - ann.end.y) * ph };
+        page.drawLine({ start: startPt, end: endPt, thickness, color, opacity });
+        if (ann.kind === 'arrow') {
+          const [leftWing, rightWing] = computeArrowHeadPoints(
+            startPt,
+            endPt,
+            Math.max(8, thickness * 4.5)
+          );
+          page.drawLine({ start: endPt, end: leftWing, thickness, color, opacity });
+          page.drawLine({ start: endPt, end: rightWing, thickness, color, opacity });
+        }
+      } else if (ann.kind === 'rect') {
+        const box = normalizeBoxFromPoints(ann.start, ann.end);
+        page.drawRectangle({
+          x: box.x * pw,
+          y: (1 - box.y - box.height) * ph,
+          width: box.width * pw,
+          height: box.height * ph,
+          borderColor: color,
+          borderWidth: Math.max(1, ann.strokeWidth * 0.75),
+          borderOpacity: ann.opacity ?? 0.92,
+        });
+      } else if (ann.kind === 'filledRect') {
+        const box = normalizeBoxFromPoints(ann.start, ann.end);
+        page.drawRectangle({
+          x: box.x * pw,
+          y: (1 - box.y - box.height) * ph,
+          width: box.width * pw,
+          height: box.height * ph,
+          color,
+          opacity: ann.opacity ?? 0.85,
+        });
+      } else if (ann.kind === 'ellipse') {
+        const box = normalizeBoxFromPoints(ann.start, ann.end);
+        page.drawEllipse({
+          x: (box.x + box.width / 2) * pw,
+          y: (1 - box.y - box.height / 2) * ph,
+          xScale: (box.width * pw) / 2,
+          yScale: (box.height * ph) / 2,
+          borderColor: color,
+          borderWidth: Math.max(1, ann.strokeWidth * 0.75),
+          borderOpacity: ann.opacity ?? 0.92,
+        });
+      } else if (ann.kind === 'note') {
+        const cx = ann.x * pw;
+        const cy = (1 - ann.y) * ph;
+        page.drawCircle({ x: cx, y: cy, size: 7, color, opacity: 0.92 });
+      } else if (ann.kind === 'text' && ann.content.trim()) {
+        // Embed ASCII-safe text callout cleanly (non-ASCII preserved in app metadata & Markdown export)
+        const asciiText = ann.content.replace(/[^\x20-\x7E]/g, '').trim();
+        if (asciiText) {
+          page.drawText(asciiText, {
+            x: ann.x * pw,
+            y: Math.max(12, (1 - ann.y) * ph - ann.fontSize),
+            size: Math.max(9, Math.min(20, ann.fontSize * 0.8)),
+            font,
+            color,
+          });
+        }
+      }
+    }
+
+    return doc.save();
   }
 
   async generateSamplePdf(): Promise<Uint8Array> {
@@ -899,8 +1197,104 @@ class WebPdfEngine implements IPdfEngine {
       y -= 68;
     }
 
+    // Embed real spec-compliant PDF /Outlines bookmark hierarchy for native TOC inspection
+    embedSamplePdfOutlines(doc, [
+      {
+        title: '1. Peer Split-Pane & MuPDF Overview',
+        pageIndex: 0,
+        children: [{ title: '1.1 Design Principles', pageIndex: 0 }],
+      },
+      {
+        title: '2. Symmetric Binary Pane Layout Tree',
+        pageIndex: 1,
+        children: [{ title: '2.1 Focus & Invariant Guarantees', pageIndex: 1 }],
+      },
+      {
+        title: '3. Viewport Virtualization & Canvas Reclaim',
+        pageIndex: 2,
+        children: [{ title: '3.1 Canvas Zeroing Contract', pageIndex: 2 }],
+      },
+      {
+        title: '4. Background Tab Hibernation Lifecycle',
+        pageIndex: 3,
+        children: [{ title: '4.1 Preserved Snapshot Fields', pageIndex: 3 }],
+      },
+      {
+        title: '5. Structural PDF Manipulation & CropBox',
+        pageIndex: 4,
+      },
+      {
+        title: '6. Migrating to Tauri v2 + Rust MuPDF',
+        pageIndex: 5,
+      },
+    ]);
+
     return doc.save();
   }
+}
+
+interface SampleBookmarkSpec {
+  title: string;
+  pageIndex: number;
+  children?: SampleBookmarkSpec[];
+}
+
+function embedSamplePdfOutlines(doc: PDFDocument, specs: SampleBookmarkSpec[]): void {
+  const ctx = doc.context;
+  const pages = doc.getPages();
+  const outlinesRef = ctx.nextRef();
+
+  const buildLevel = (
+    items: SampleBookmarkSpec[],
+    parentRef: ReturnType<typeof ctx.nextRef>
+  ): { firstRef: ReturnType<typeof ctx.nextRef>; lastRef: ReturnType<typeof ctx.nextRef>; totalCount: number } | null => {
+    if (items.length === 0) return null;
+    const refs = items.map(() => ctx.nextRef());
+    let totalCount = items.length;
+
+    items.forEach((spec, idx) => {
+      const ref = refs[idx];
+      const pageRef = pages[Math.min(spec.pageIndex, pages.length - 1)].ref;
+      const dest = PDFArray.withContext(ctx);
+      dest.push(pageRef);
+      dest.push(PDFName.of('Fit'));
+
+      const dict = ctx.obj({
+        Title: PDFHexString.fromText(spec.title),
+        Parent: parentRef,
+        Dest: dest,
+      });
+
+      if (idx > 0) dict.set(PDFName.of('Prev'), refs[idx - 1]);
+      if (idx < items.length - 1) dict.set(PDFName.of('Next'), refs[idx + 1]);
+
+      if (spec.children && spec.children.length > 0) {
+        const sub = buildLevel(spec.children, ref);
+        if (sub) {
+          dict.set(PDFName.of('First'), sub.firstRef);
+          dict.set(PDFName.of('Last'), sub.lastRef);
+          dict.set(PDFName.of('Count'), PDFNumber.of(sub.totalCount));
+          totalCount += sub.totalCount;
+        }
+      }
+
+      ctx.assign(ref, dict);
+    });
+
+    return { firstRef: refs[0], lastRef: refs[refs.length - 1], totalCount };
+  };
+
+  const rootLevel = buildLevel(specs, outlinesRef);
+  if (!rootLevel) return;
+
+  const outlinesDict = ctx.obj({
+    Type: 'Outlines',
+    First: rootLevel.firstRef,
+    Last: rootLevel.lastRef,
+    Count: PDFNumber.of(rootLevel.totalCount),
+  });
+  ctx.assign(outlinesRef, outlinesDict);
+  doc.catalog.set(PDFName.of('Outlines'), outlinesRef);
 }
 
 function applyNormalizedCropBox(

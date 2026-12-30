@@ -56,6 +56,8 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
   const activeBlockTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const suppressSyncRef = useRef(false);
   const restoredRef = useRef(false);
+  const lastHandledSyncSeqRef = useRef<number>(0);
+  const lastHandledHeadingSeqRef = useRef<number>(0);
 
   const blocks = useMemo(() => parseMarkdownBlocks(content), [content]);
 
@@ -75,9 +77,12 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     }
   }, [isSourceMode, snapshot.scrollTop, tabId]);
 
-  // Sync scroll from sibling pane
+  // Sync scroll from sibling pane (once per seq)
   useEffect(() => {
     if (!externalScrollRatio) return;
+    if (externalScrollRatio.seq === lastHandledSyncSeqRef.current) return;
+    lastHandledSyncSeqRef.current = externalScrollRatio.seq;
+
     const el = isSourceMode ? sourceTextareaRef.current : scrollContainerRef.current;
     if (!el) return;
     const maxScroll = el.scrollHeight - el.clientHeight;
@@ -87,11 +92,14 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     requestAnimationFrame(() => {
       suppressSyncRef.current = false;
     });
-  }, [externalScrollRatio, isSourceMode]);
+  }, [externalScrollRatio?.ratio, externalScrollRatio?.seq, isSourceMode]);
 
-  // Scroll to heading from sidebar TOC
+  // Scroll to heading from sidebar TOC (once per seq)
   useEffect(() => {
     if (!scrollToHeadingRequest) return;
+    if (scrollToHeadingRequest.seq === lastHandledHeadingSeqRef.current) return;
+    lastHandledHeadingSeqRef.current = scrollToHeadingRequest.seq;
+
     const container = scrollContainerRef.current;
     if (!container) return;
     const target = container.querySelector<HTMLElement>(
@@ -100,7 +108,7 @@ export const MarkdownEditor: React.FC<MarkdownEditorProps> = ({
     if (target) {
       target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
-  }, [scrollToHeadingRequest]);
+  }, [scrollToHeadingRequest?.headingId, scrollToHeadingRequest?.seq]);
 
   // Auto-size inline block textarea
   const autoResizeTextarea = useCallback((el: HTMLTextAreaElement | null) => {

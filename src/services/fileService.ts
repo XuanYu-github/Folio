@@ -5,6 +5,8 @@ export interface OpenedFileResult {
   kind: FileKind;
   markdownContent?: string;
   pdfBytes?: Uint8Array;
+  rawBytes?: Uint8Array;
+  textContent?: string;
   fileHandle?: FileSystemFileHandle;
   nativePath?: string;
 }
@@ -16,6 +18,17 @@ export interface SaveFileResult {
   fileName: string;
 }
 
+export const ALL_SUPPORTED_KINDS: FileKind[] = [
+  'pdf',
+  'markdown',
+  'epub',
+  'fb2',
+  'txt',
+  'docx',
+  'pptx',
+  'csv',
+];
+
 /**
  * Decoupled File Service contract.
  * Web implementation uses File System Access API with <input>/Blob download fallback.
@@ -23,7 +36,7 @@ export interface SaveFileResult {
  * and `@tauri-apps/plugin-fs` without touching any React UI components.
  */
 export interface IFileService {
-  openFiles(accept?: ('pdf' | 'markdown')[]): Promise<OpenedFileResult[]>;
+  openFiles(accept?: FileKind[]): Promise<OpenedFileResult[]>;
   readDroppedFiles(fileList: FileList): Promise<OpenedFileResult[]>;
   saveMarkdown(
     fileName: string,
@@ -57,12 +70,16 @@ declare global {
   }
 }
 
-function detectFileKind(name: string): FileKind | null {
+export function detectFileKind(name: string): FileKind | null {
   const lower = name.toLowerCase();
   if (lower.endsWith('.pdf')) return 'pdf';
-  if (lower.endsWith('.md') || lower.endsWith('.markdown') || lower.endsWith('.txt')) {
-    return 'markdown';
-  }
+  if (lower.endsWith('.md') || lower.endsWith('.markdown')) return 'markdown';
+  if (lower.endsWith('.epub')) return 'epub';
+  if (lower.endsWith('.fb2')) return 'fb2';
+  if (lower.endsWith('.txt')) return 'txt';
+  if (lower.endsWith('.docx')) return 'docx';
+  if (lower.endsWith('.pptx')) return 'pptx';
+  if (lower.endsWith('.csv') || lower.endsWith('.tsv')) return 'csv';
   return null;
 }
 
@@ -83,24 +100,63 @@ async function readFileObject(
     };
   }
 
+  if (kind === 'epub' || kind === 'docx' || kind === 'pptx') {
+    const buffer = await file.arrayBuffer();
+    return {
+      name: file.name,
+      kind,
+      rawBytes: new Uint8Array(buffer),
+      fileHandle,
+    };
+  }
+
   const text = await file.text();
+  if (kind === 'markdown') {
+    return {
+      name: file.name,
+      kind: 'markdown',
+      markdownContent: text,
+      fileHandle,
+    };
+  }
+
   return {
     name: file.name,
-    kind: 'markdown',
-    markdownContent: text,
+    kind,
+    textContent: text,
     fileHandle,
   };
 }
 
-function openViaHiddenInput(accept: ('pdf' | 'markdown')[]): Promise<OpenedFileResult[]> {
+function buildExtensionsForAccept(accept: FileKind[]): string[] {
+  const exts: string[] = [];
+  if (accept.includes('pdf')) exts.push('.pdf', 'application/pdf');
+  if (accept.includes('markdown')) exts.push('.md', '.markdown', 'text/markdown');
+  if (accept.includes('epub')) exts.push('.epub', 'application/epub+zip');
+  if (accept.includes('fb2')) exts.push('.fb2');
+  if (accept.includes('txt')) exts.push('.txt', 'text/plain');
+  if (accept.includes('docx')) {
+    exts.push(
+      '.docx',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+    );
+  }
+  if (accept.includes('pptx')) {
+    exts.push(
+      '.pptx',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+    );
+  }
+  if (accept.includes('csv')) exts.push('.csv', '.tsv', 'text/csv');
+  return exts;
+}
+
+function openViaHiddenInput(accept: FileKind[]): Promise<OpenedFileResult[]> {
   return new Promise((resolve) => {
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
-    const exts: string[] = [];
-    if (accept.includes('pdf')) exts.push('.pdf', 'application/pdf');
-    if (accept.includes('markdown')) exts.push('.md', '.markdown', '.txt', 'text/markdown');
-    input.accept = exts.join(',');
+    input.accept = buildExtensionsForAccept(accept).join(',');
 
     input.onchange = async () => {
       const files = input.files;
@@ -122,26 +178,35 @@ function openViaHiddenInput(accept: ('pdf' | 'markdown')[]): Promise<OpenedFileR
 }
 
 class WebFileService implements IFileService {
-  async openFiles(accept: ('pdf' | 'markdown')[] = ['pdf', 'markdown']): Promise<OpenedFileResult[]> {
-    // Prefer File System Access API when running in a top-level context that supports it.
+  async openFiles(accept: FileKind[] = ALL_SUPPORTED_KINDS): Promise<OpenedFileResult[]> {
     if (typeof window !== 'undefined' && typeof window.showOpenFilePicker === 'function') {
       try {
-        const types: Array<{ description: string; accept: Record<string, string[]> }> = [];
         const acceptMap: Record<string, string[]> = {};
-        if (accept.includes('pdf')) {
-          acceptMap['application/pdf'] = ['.pdf'];
+        if (accept.includes('pdf')) acceptMap['application/pdf'] = ['.pdf'];
+        if (accept.includes('markdown')) acceptMap['text/markdown'] = ['.md', '.markdown'];
+        if (accept.includes('epub')) acceptMap['application/epub+zip'] = ['.epub'];
+        if (accept.includes('fb2')) acceptMap['application/x-fictionbook+xml'] = ['.fb2'];
+        if (accept.includes('txt')) acceptMap['text/plain'] = ['.txt'];
+        if (accept.includes('docx')) {
+          acceptMap[
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          ] = ['.docx'];
         }
-        if (accept.includes('markdown')) {
-          acceptMap['text/markdown'] = ['.md', '.markdown', '.txt'];
+        if (accept.includes('pptx')) {
+          acceptMap[
+            'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+          ] = ['.pptx'];
         }
-        types.push({
-          description: 'Documents (PDF, Markdown)',
-          accept: acceptMap,
-        });
+        if (accept.includes('csv')) acceptMap['text/csv'] = ['.csv', '.tsv'];
 
         const handles = await window.showOpenFilePicker({
           multiple: true,
-          types,
+          types: [
+            {
+              description: 'Documents (PDF, Markdown, EPUB, DOCX, PPTX, CSV, TXT, FB2)',
+              accept: acceptMap,
+            },
+          ],
         });
         const results: OpenedFileResult[] = [];
         for (const handle of handles) {
@@ -151,7 +216,6 @@ class WebFileService implements IFileService {
         }
         return results;
       } catch (err) {
-        // User cancelled dialog
         if (err instanceof DOMException && err.name === 'AbortError') {
           return [];
         }
@@ -176,9 +240,10 @@ class WebFileService implements IFileService {
     content: string,
     existingHandle?: FileSystemFileHandle
   ): Promise<SaveFileResult> {
-    const normalizedName = fileName.endsWith('.md') || fileName.endsWith('.markdown')
-      ? fileName
-      : `${fileName}.md`;
+    const normalizedName =
+      fileName.endsWith('.md') || fileName.endsWith('.markdown')
+        ? fileName
+        : `${fileName}.md`;
 
     if (existingHandle && typeof existingHandle.createWritable === 'function') {
       try {
@@ -192,7 +257,7 @@ class WebFileService implements IFileService {
           fileName: normalizedName,
         };
       } catch {
-        // Fall through to save picker or download
+        // Fall through
       }
     }
 
@@ -220,7 +285,6 @@ class WebFileService implements IFileService {
         if (err instanceof DOMException && err.name === 'AbortError') {
           return { saved: false, method: 'fs-access', fileName: normalizedName };
         }
-        // Fall through to blob download if blocked by iframe sandbox
       }
     }
 
@@ -233,7 +297,9 @@ class WebFileService implements IFileService {
     bytes: Uint8Array,
     existingHandle?: FileSystemFileHandle
   ): Promise<SaveFileResult> {
-    const normalizedName = fileName.toLowerCase().endsWith('.pdf') ? fileName : `${fileName}.pdf`;
+    const normalizedName = fileName.toLowerCase().endsWith('.pdf')
+      ? fileName
+      : `${fileName}.pdf`;
     const safeBytes = new Uint8Array(bytes);
 
     if (existingHandle && typeof existingHandle.createWritable === 'function') {

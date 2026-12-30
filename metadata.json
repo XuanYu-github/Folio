@@ -1,0 +1,6 @@
+{
+  "name": "Folio — PDF & Markdown Workbench",
+  "description": "Minimalist local PDF and Markdown split-pane reading, live editing, and page manipulation workbench.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

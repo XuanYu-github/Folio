@@ -4,13 +4,17 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUpRight,
+  BookOpenText,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Circle,
   Columns2,
+  Contrast,
   Download,
   Eraser,
   FileOutput,
+  FileText,
   GripHorizontal,
   GripVertical,
   Hand,
@@ -26,7 +30,10 @@ import {
   Plus,
   Redo2,
   RotateCw,
+  ScrollText,
   Search,
+  Send,
+  SlidersHorizontal,
   Square,
   StickyNote,
   Trash2,
@@ -40,6 +47,10 @@ import type {
   AnnotationDockPosition,
   PdfAnnotation,
   PdfAnnotationTool,
+  PdfPaperTone,
+  PdfReadingMode,
+  PdfRevisionCheckpoint,
+  PdfSignatureAnnotation,
   TabViewSnapshot,
   WorkspaceFile,
 } from '../types';
@@ -57,9 +68,19 @@ import {
   formatFileSize,
   normalizeClientRects,
 } from '../utils/pdfAnnotations';
+import {
+  addReplyToAnnotation,
+  filterAnnotationsByReviewStatus,
+  getPaperToneFilterCss,
+  groupTextSpansIntoReflowBlocks,
+  toggleAnnotationResolved,
+  type AnnotationReviewFilter,
+  type PdfReflowBlock,
+} from '../utils/pdfCraftUtils';
 import { createRuntimeId } from '../utils/paneTree';
 import { PdfPageEditor } from './PdfPageEditor';
 import { PdfAnnotationLayer } from './PdfAnnotationLayer';
+import { PdfToolsModal } from './PdfToolsModal';
 
 interface PdfReaderProps {
   file: WorkspaceFile;
@@ -70,7 +91,13 @@ interface PdfReaderProps {
   onUpdateSnapshot: (tabId: string, patch: Partial<TabViewSnapshot>) => void;
   onEmitSyncScroll: (sourceTabId: string, ratio: number) => void;
   onPdfLoaded: (fileId: string, pageCount: number) => void;
-  onApplyEditedPdf: (fileId: string, nextBytes: Uint8Array, pageCount: number) => void;
+  onApplyEditedPdf: (
+    fileId: string,
+    nextBytes: Uint8Array,
+    pageCount: number,
+    checkpointLabel?: string
+  ) => void;
+  onRestorePdfCheckpoint?: (fileId: string, checkpoint: PdfRevisionCheckpoint) => void;
   onOpenExtractedPdf: (name: string, bytes: Uint8Array) => void;
   onUpdateAnnotations: (fileId: string, annotations: PdfAnnotation[]) => void;
   onExportAnnotationsNote: (title: string, markdown: string) => void;
@@ -117,6 +144,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   onEmitSyncScroll,
   onPdfLoaded,
   onApplyEditedPdf,
+  onRestorePdfCheckpoint,
   onOpenExtractedPdf,
   onUpdateAnnotations,
   onExportAnnotationsNote,
@@ -124,6 +152,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   onNotify,
 }) => {
   const [meta, setMeta] = useState<PdfDocumentMeta | null>(null);
+  const [loadedVersionKey, setLoadedVersionKey] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState<number>(snapshot.page || 1);
   const [zoom, setZoom] = useState<number>(snapshot.zoom || 1);
@@ -141,17 +170,34 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
   const [opacity, setOpacity] = useState<number>(1);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(null);
   const [showAnnotationsList, setShowAnnotationsList] = useState<boolean>(false);
+  const [reviewFilter, setReviewFilter] = useState<AnnotationReviewFilter>('all');
+  const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState<string>('');
   const [selectionBubble, setSelectionBubble] = useState<TextSelectionBubble | null>(null);
+
+  // PdfCraft Tools Studio modal state
+  const [toolsModalOpen, setToolsModalOpen] = useState<boolean>(false);
 
   // Undo / Redo stacks for PDF annotations
   const [undoStack, setUndoStack] = useState<PdfAnnotation[][]>([]);
   const [redoStack, setRedoStack] = useState<PdfAnnotation[][]>([]);
 
-  // Floating Bottom Control Dock state
+  // Floating Bottom Control Dock & PdfCraft Reading Mode / Paper Tone state
   const [bottomDockExpanded, setBottomDockExpanded] = useState<boolean>(true);
-  const [twoPageSpread, setTwoPageSpread] = useState<boolean>(false);
+  const [readingMode, setReadingMode] = useState<PdfReadingMode>(
+    snapshot.pdfReadingMode ?? 'continuous'
+  );
+  const [layoutMenuOpen, setLayoutMenuOpen] = useState<boolean>(false);
+  const [paperTone, setPaperTone] = useState<PdfPaperTone>(
+    snapshot.pdfPaperTone ?? 'original'
+  );
+  const [reflowFontSize, setReflowFontSize] = useState<number>(16);
+  const [reflowBlocks, setReflowBlocks] = useState<PdfReflowBlock[]>([]);
+  const [reflowLoading, setReflowLoading] = useState<boolean>(false);
   const [viewRotation, setViewRotation] = useState<number>(0);
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+
+  const twoPageSpread = readingMode === 'two-page';
 
   // In-PDF Full-Text Search state
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
@@ -244,14 +290,41 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
   const isPageEditorOpen = Boolean(snapshot.isPageEditorOpen);
 
-  // Sync local state when switching tabId or waking from hibernation
+  // Sync local state when switching tabId or file (do not reset on in-place revision edits)
   useEffect(() => {
     setCurrentPage(snapshot.page || 1);
     setZoom(snapshot.zoom || 1);
+    setReadingMode(snapshot.pdfReadingMode ?? 'continuous');
+    setPaperTone(snapshot.pdfPaperTone ?? 'original');
     setUndoStack([]);
     setRedoStack([]);
     restoredScrollRef.current = false;
-  }, [tabId, file.id, file.revision]);
+  }, [tabId, file.id]);
+
+  const expectedVersionKey = `${file.id}::${file.revision}`;
+  const isDocReady = loadedVersionKey === expectedVersionKey && meta !== null;
+
+  // Extract reading-order Reflow blocks whenever in PdfCraft Reflow mode
+  useEffect(() => {
+    if (readingMode !== 'reflow' || !isDocReady) return;
+    let cancelled = false;
+    setReflowLoading(true);
+    pdfEngine
+      .getPageTextSpans(file.id, currentPage, 1, viewRotation)
+      .then((spans) => {
+        if (cancelled) return;
+        setReflowBlocks(groupTextSpansIntoReflowBlocks(spans));
+      })
+      .catch(() => {
+        if (!cancelled) setReflowBlocks([]);
+      })
+      .finally(() => {
+        if (!cancelled) setReflowLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentPage, file.id, isDocReady, loadedVersionKey, readingMode, viewRotation]);
 
   // Cancel TTS if unmounted
   useEffect(() => {
@@ -273,6 +346,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       .then((loaded) => {
         if (cancelled) return;
         setMeta(loaded);
+        setLoadedVersionKey(`${file.id}::${file.revision}`);
         onPdfLoaded(file.id, loaded.pageCount);
       })
       .catch((err) => {
@@ -514,6 +588,46 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
       );
     },
     [annotations, commitAnnotations]
+  );
+
+  const handleAddCommentReply = useCallback(
+    (id: string, text: string) => {
+      const next = addReplyToAnnotation(annotations, id, text, '我');
+      if (next !== annotations) {
+        commitAnnotations(next, true);
+      }
+    },
+    [annotations, commitAnnotations]
+  );
+
+  const handleToggleCommentResolved = useCallback(
+    (id: string) => {
+      commitAnnotations(toggleAnnotationResolved(annotations, id), true);
+    },
+    [annotations, commitAnnotations]
+  );
+
+  const handleSelectReadingMode = useCallback(
+    (nextMode: PdfReadingMode) => {
+      setReadingMode(nextMode);
+      setLayoutMenuOpen(false);
+      onUpdateSnapshot(tabId, { pdfReadingMode: nextMode });
+    },
+    [onUpdateSnapshot, tabId]
+  );
+
+  const handleCyclePaperTone = useCallback(() => {
+    const order: PdfPaperTone[] = ['original', 'sepia', 'dark'];
+    const nextTone = order[(order.indexOf(paperTone) + 1) % order.length];
+    setPaperTone(nextTone);
+    onUpdateSnapshot(tabId, { pdfPaperTone: nextTone });
+  }, [onUpdateSnapshot, paperTone, tabId]);
+
+  const handlePlaceSignature = useCallback(
+    (sig: PdfSignatureAnnotation) => {
+      handleAddAnnotation(sig);
+    },
+    [handleAddAnnotation]
   );
 
   const handleUndo = useCallback(() => {
@@ -860,6 +974,18 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           <button
             type="button"
             disabled={!file.pdfBytes}
+            onClick={() => setToolsModalOpen(true)}
+            aria-label="打开 PDF 工具箱"
+            title="PdfCraft 工具箱（属性、表单填写、手写签名、水印页码、隐私清理与版本快照）"
+            className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg text-[#4E4B44] dark:text-[#C5CBD8] hover:bg-[#ECE9E0] dark:hover:bg-[#232631] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>工具</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={!file.pdfBytes}
             onClick={() => onUpdateSnapshot(tabId, { isPageEditorOpen: true })}
             className="inline-flex items-center gap-1 px-2 py-1 text-xs font-medium rounded-lg text-[#2B6E5C] dark:text-[#7CEAC0] hover:bg-[#2B6E5C]/10 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
           >
@@ -872,7 +998,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             disabled={!file.pdfBytes}
             onClick={() => onSavePdf(file.id)}
             aria-label="保存或导出 PDF"
-            title="导出/保存 PDF（自动写入全部批注）"
+            title="导出/保存 PDF（自动写入全部批注与签名）"
             className="p-1.5 rounded-lg text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#ECE9E0] dark:hover:bg-[#232631] disabled:opacity-40 transition-colors shrink-0"
           >
             <Download className="w-3.5 h-3.5" />
@@ -899,8 +1025,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             />
           )}
 
-          {/* 4-EDGE DOCKABLE FLOATING ANNOTATION BAR */}
-          {showAnnotationDock && (() => {
+          {/* 4-EDGE DOCKABLE FLOATING ANNOTATION BAR (hidden in Reflow reading mode) */}
+          {showAnnotationDock && readingMode !== 'reflow' && (() => {
             const isVerticalDock = dockPosition === 'left' || dockPosition === 'right';
             const dockWrapperPosClass =
               dockPosition === 'top'
@@ -1256,15 +1382,16 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             onClick={() => {
               if (activeNoteId) setActiveNoteId(null);
               if (dockMenuOpen) setDockMenuOpen(false);
+              if (layoutMenuOpen) setLayoutMenuOpen(false);
             }}
             className={`flex-1 min-w-0 min-h-0 overflow-auto relative ${
-              showAnnotationDock && dockPosition === 'top' ? 'pt-22' : 'pt-6'
+              readingMode !== 'reflow' && showAnnotationDock && dockPosition === 'top' ? 'pt-22' : 'pt-6'
             } ${
-              showAnnotationDock && dockPosition === 'bottom' ? 'pb-38' : 'pb-24'
+              readingMode !== 'reflow' && showAnnotationDock && dockPosition === 'bottom' ? 'pb-38' : 'pb-24'
             } ${
-              showAnnotationDock && dockPosition === 'left'
+              readingMode !== 'reflow' && showAnnotationDock && dockPosition === 'left'
                 ? 'pl-20 pr-5'
-                : showAnnotationDock && dockPosition === 'right'
+                : readingMode !== 'reflow' && showAnnotationDock && dockPosition === 'right'
                   ? 'pl-5 pr-20'
                   : 'px-5'
             } ${
@@ -1276,6 +1403,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             }`}
             data-testid="pdf-viewport"
             data-current-page={currentPage}
+            data-reading-mode={readingMode}
+            data-paper-tone={paperTone}
           >
             {/* Floating Quick-Highlight Bubble when selecting text in Select mode */}
             {selectionBubble && (
@@ -1319,6 +1448,84 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               <div className="flex items-center justify-center h-64 text-xs font-mono text-[#7A776F] dark:text-[#8E95A5]">
                 正在加载 PDF 页面元数据...
               </div>
+            ) : readingMode === 'reflow' ? (
+              <article
+                data-testid="pdf-reflow-view"
+                className={`max-w-[68ch] mx-auto rounded-xl border px-7 py-7 shadow-sm transition-colors ${
+                  paperTone === 'dark'
+                    ? 'bg-[#171920] border-[#282C3A] text-[#E2E6F0]'
+                    : paperTone === 'sepia'
+                      ? 'bg-[#F6EFE0] border-[#E4D9C2] text-[#2F281E]'
+                      : 'bg-white dark:bg-[#181B22] border-[#E2DFD7] dark:border-[#262A35] text-[#1C1B18] dark:text-[#E5E8F0]'
+                }`}
+                style={{ fontSize: `${reflowFontSize}px`, lineHeight: 1.78 }}
+              >
+                <div className="flex items-center justify-between gap-2 pb-4 mb-5 border-b border-current/10 text-xs font-mono tabular-nums opacity-75">
+                  <span>
+                    重排阅读视图 · 第 {currentPage} / {totalPages} 页
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      aria-label="减小重排字号"
+                      onClick={() => setReflowFontSize((s) => Math.max(13, s - 1))}
+                      className="px-1.5 py-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                    >
+                      A-
+                    </button>
+                    <span>{reflowFontSize}px</span>
+                    <button
+                      type="button"
+                      aria-label="增大重排字号"
+                      onClick={() => setReflowFontSize((s) => Math.min(24, s + 1))}
+                      className="px-1.5 py-0.5 rounded hover:bg-black/5 dark:hover:bg-white/10"
+                    >
+                      A+
+                    </button>
+                  </div>
+                </div>
+
+                {reflowLoading ? (
+                  <p className="text-xs font-mono opacity-60 py-10 text-center">
+                    正在按阅读顺序重排第 {currentPage} 页文本...
+                  </p>
+                ) : reflowBlocks.length === 0 ? (
+                  <p className="text-sm opacity-70 py-10 text-center">
+                    第 {currentPage} 页未提取到可重排文本（可能是纯图片扫描页），请切回原版页面视图查看。
+                  </p>
+                ) : (
+                  <div className="space-y-4">
+                    {reflowBlocks.map((block, bIdx) => {
+                      if (block.kind === 'heading') {
+                        const cls =
+                          block.level === 1
+                            ? 'text-[1.45em] font-semibold tracking-tight leading-snug pt-2'
+                            : block.level === 2
+                              ? 'text-[1.2em] font-semibold leading-snug pt-1.5'
+                              : 'text-[1.06em] font-semibold leading-snug pt-1';
+                        return (
+                          <h3 key={bIdx} className={cls}>
+                            {block.text}
+                          </h3>
+                        );
+                      }
+                      if (block.kind === 'list') {
+                        return (
+                          <div key={bIdx} className="flex items-start gap-2.5 pl-1">
+                            <span className="mt-2.5 w-1.5 h-1.5 rounded-full bg-current opacity-55 shrink-0" />
+                            <p className="flex-1">{block.text}</p>
+                          </div>
+                        );
+                      }
+                      return (
+                        <p key={bIdx} className="text-pretty">
+                          {block.text}
+                        </p>
+                      );
+                    })}
+                  </div>
+                )}
+              </article>
             ) : (
               <div
                 className={
@@ -1329,20 +1536,27 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
               >
                 {meta.pages.map((pageDim, idx) => {
                   const pageNumber = idx + 1;
-                  const isInBuffer = Math.abs(pageNumber - currentPage) <= VIRTUAL_BUFFER;
+                  if (readingMode === 'single' && pageNumber !== currentPage) {
+                    return null;
+                  }
+                  const isInBuffer =
+                    readingMode === 'single'
+                      ? pageNumber === currentPage
+                      : Math.abs(pageNumber - currentPage) <= VIRTUAL_BUFFER;
                   return (
                     <VirtualizedPdfPage
-                      key={`${file.id}-r${file.revision}-p${pageNumber}`}
+                      key={`${file.id}-p${pageNumber}`}
                       refCallback={(el) => {
                         pageRefs.current[pageNumber] = el;
                       }}
                       docKey={file.id}
-                      revision={file.revision}
+                      versionKey={loadedVersionKey}
                       pageNumber={pageNumber}
                       dimensions={pageDim}
                       scale={effectiveScale}
                       extraRotation={viewRotation}
-                      shouldRender={isInBuffer}
+                      paperTone={paperTone}
+                      shouldRender={isInBuffer && isDocReady}
                       tool={tool}
                       color={activeColor}
                       strokeWidth={strokeWidth}
@@ -1353,6 +1567,8 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                       onAddAnnotation={handleAddAnnotation}
                       onUpdateAnnotation={handleUpdateAnnotation}
                       onDeleteAnnotation={handleDeleteAnnotation}
+                      onAddReply={handleAddCommentReply}
+                      onToggleResolved={handleToggleCommentResolved}
                     />
                   );
                 })}
@@ -1366,9 +1582,9 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
             className="absolute bottom-8 left-1/2 -translate-x-1/2 z-20 max-w-[calc(100%-20px)]"
           >
             {bottomDockExpanded ? (
-              <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl border border-[#DDD9CE] dark:border-[#2E3240] bg-[#FAF9F4]/95 dark:bg-[#1B1E26]/95 backdrop-blur-sm shadow-[0_6px_24px_rgba(28,27,24,0.10)] overflow-x-auto">
+              <div className="flex items-center gap-1 px-2 py-1.5 rounded-2xl border border-[#DDD9CE] dark:border-[#2E3240] bg-[#FAF9F4]/95 dark:bg-[#1B1E26]/95 backdrop-blur-sm shadow-[0_6px_24px_rgba(28,27,24,0.10)] overflow-x-auto">
                 {/* Page Slider */}
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-1 shrink-0">
                   <span className="text-xs font-mono tabular-nums text-[#3B3934] dark:text-[#D5DAE5] min-w-[12px] text-right">
                     {currentPage}
                   </span>
@@ -1379,7 +1595,7 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                     max={Math.max(1, totalPages)}
                     value={Math.min(currentPage, totalPages)}
                     onChange={(e) => jumpToPage(Number(e.target.value))}
-                    className="w-16 xl:w-24 h-1.5 rounded-full appearance-none bg-[#E3DFD5] dark:bg-[#2F3444] accent-[#1C1B18] dark:accent-[#ECEEF2] cursor-pointer"
+                    className="w-12 xl:w-20 h-1.5 rounded-full appearance-none bg-[#E3DFD5] dark:bg-[#2F3444] accent-[#1C1B18] dark:accent-[#ECEEF2] cursor-pointer"
                   />
                   <span className="text-xs font-mono tabular-nums text-[#6E6B63] dark:text-[#8E95A5] min-w-[12px]">
                     {totalPages}
@@ -1388,21 +1604,60 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
 
                 <span className="h-4 w-px bg-[#E2DED4] dark:bg-[#2E3240] shrink-0" aria-hidden="true" />
 
-                {/* Single / Two-Page Spread Toggle */}
-                <button
-                  type="button"
-                  aria-pressed={twoPageSpread}
-                  aria-label="切换双页对开视图"
-                  title={twoPageSpread ? '切换为单页连续视图' : '切换为双页并排视图'}
-                  onClick={() => setTwoPageSpread((v) => !v)}
-                  className={`p-1 rounded-lg border transition-colors shrink-0 ${
-                    twoPageSpread
-                      ? 'bg-[#FAF9F5] dark:bg-[#242936] border-[#2B6E5C] dark:border-[#6EE7B7] text-[#2B6E5C] dark:text-[#6EE7B7]'
-                      : 'border-[#DFDBD0] dark:border-[#2E3240] text-[#4E4B44] dark:text-[#AEB5C4] hover:bg-[#EFECE4] dark:hover:bg-[#252936]'
-                  }`}
-                >
-                  <Columns2 className="w-3.5 h-3.5" />
-                </button>
+                {/* PdfCraft 4-Mode Reading Layout Selector (Continuous / Single / Two-Page / Reflow) + Paper Tone */}
+                <div className="relative flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    aria-expanded={layoutMenuOpen}
+                    aria-label="切换阅读排版模式"
+                    title="切换阅读模式：连续 / 单页 / 双页 / 重排"
+                    onClick={() => setLayoutMenuOpen((v) => !v)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-1 rounded-lg border text-[11px] font-medium transition-colors shrink-0 whitespace-nowrap ${
+                      readingMode !== 'continuous'
+                        ? 'bg-[#FAF9F5] dark:bg-[#242936] border-[#2B6E5C] dark:border-[#6EE7B7] text-[#2B6E5C] dark:text-[#6EE7B7]'
+                        : 'border-[#DFDBD0] dark:border-[#2E3240] text-[#4E4B44] dark:text-[#AEB5C4] hover:bg-[#EFECE4] dark:hover:bg-[#252936]'
+                    }`}
+                  >
+                    {readingMode === 'two-page' ? (
+                      <Columns2 className="w-3.5 h-3.5" />
+                    ) : readingMode === 'reflow' ? (
+                      <BookOpenText className="w-3.5 h-3.5" />
+                    ) : readingMode === 'single' ? (
+                      <FileText className="w-3.5 h-3.5" />
+                    ) : (
+                      <ScrollText className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {readingMode === 'continuous'
+                        ? '连续'
+                        : readingMode === 'single'
+                          ? '单页'
+                          : readingMode === 'two-page'
+                            ? '双页'
+                            : '重排'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-label="切换纸张色调"
+                    title={`纸张模式：${
+                      paperTone === 'original'
+                        ? '原色'
+                        : paperTone === 'sepia'
+                          ? '护眼暖黄'
+                          : '深色护眼'
+                    }（点击循环切换）`}
+                    onClick={handleCyclePaperTone}
+                    className={`p-1 rounded-lg border transition-colors shrink-0 ${
+                      paperTone !== 'original'
+                        ? 'bg-[#FAF9F5] dark:bg-[#242936] border-[#2B6E5C] dark:border-[#6EE7B7] text-[#2B6E5C] dark:text-[#6EE7B7]'
+                        : 'border-[#DFDBD0] dark:border-[#2E3240] text-[#4E4B44] dark:text-[#AEB5C4] hover:bg-[#EFECE4] dark:hover:bg-[#252936]'
+                    }`}
+                  >
+                    <Contrast className="w-3.5 h-3.5" />
+                  </button>
+                </div>
 
                 {/* Prev / Next Page Group */}
                 <div className="flex items-center gap-0.5 px-1 py-0.5 rounded-xl bg-[#EFECE4] dark:bg-[#242834] shrink-0">
@@ -1549,6 +1804,38 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                 </span>
               </button>
             )}
+
+            {/* Reading Mode Popover (rendered above dock so never clipped by overflow-x-auto) */}
+            {layoutMenuOpen && bottomDockExpanded && (
+              <div
+                role="group"
+                aria-label="选择 PDF 阅读模式"
+                className="absolute bottom-full left-1/2 -translate-x-1/2 mb-1.5 flex items-center gap-1 p-1 rounded-xl border border-[#DDD9CE] dark:border-[#2E3240] bg-[#FAF9F4] dark:bg-[#1B1E26] shadow-lg whitespace-nowrap"
+              >
+                {(
+                  [
+                    { id: 'continuous', label: '连续滚动' },
+                    { id: 'single', label: '单页翻页' },
+                    { id: 'two-page', label: '双页对开' },
+                    { id: 'reflow', label: '重排阅读' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={readingMode === opt.id}
+                    onClick={() => handleSelectReadingMode(opt.id)}
+                    className={`px-2.5 py-1 text-xs rounded-lg transition-colors ${
+                      readingMode === opt.id
+                        ? 'bg-[#2B6E5C] text-white dark:bg-[#6EE7B7] dark:text-[#12141A] font-medium'
+                        : 'text-[#5C5952] dark:text-[#9CA3B4] hover:bg-[#EFECE4] dark:hover:bg-[#252834]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {/* Subtle Bottom PDF Info Strip (Screenshot 2 Style: PDF · Size · Pages · Paper | Page X of Y · Read %) */}
@@ -1565,44 +1852,83 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
           </div>
         </div>
 
-        {/* Collapsible Annotations Digest Drawer */}
+        {/* Collapsible PdfCraft Threaded Comments & Annotations Drawer */}
         {showAnnotationsList && (
           <aside
             aria-label="PDF 批注列表"
-            className="w-[244px] shrink-0 h-full border-l border-[#DFDCD2] dark:border-[#242731] bg-[#FAF9F5] dark:bg-[#16181D] flex flex-col"
+            className="w-[264px] shrink-0 h-full border-l border-[#DFDCD2] dark:border-[#242731] bg-[#FAF9F5] dark:bg-[#16181D] flex flex-col"
           >
-            <div className="px-3 py-2 border-b border-[#E5E2D9] dark:border-[#242731] flex items-center justify-between">
-              <span className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEEF2]">
-                全部批注 ({annotations.length})
-              </span>
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={handleExportDigestMarkdown}
-                  title="将全部高亮与评注导出为 Markdown 笔记"
-                  className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded text-[#2B6E5C] dark:text-[#6EE7B7] hover:bg-[#2B6E5C]/10 whitespace-nowrap"
-                >
-                  <FileOutput className="w-3 h-3" />
-                  <span>导出笔记</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowAnnotationsList(false)}
-                  aria-label="关闭批注列表"
-                  className="p-1 rounded text-[#6E6B63] dark:text-[#8E95A5] hover:bg-[#ECEAE2] dark:hover:bg-[#232631]"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
+            <div className="px-3 py-2 border-b border-[#E5E2D9] dark:border-[#242731] space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[#1C1B18] dark:text-[#ECEEF2]">
+                  全部批注 ({annotations.length})
+                </span>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={handleExportDigestMarkdown}
+                    title="将全部高亮与串式评注导出为 Markdown 笔记"
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded text-[#2B6E5C] dark:text-[#6EE7B7] hover:bg-[#2B6E5C]/10 whitespace-nowrap"
+                  >
+                    <FileOutput className="w-3 h-3" />
+                    <span>导出笔记</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowAnnotationsList(false)}
+                    aria-label="关闭批注列表"
+                    className="p-1 rounded text-[#6E6B63] dark:text-[#8E95A5] hover:bg-[#ECEAE2] dark:hover:bg-[#232631]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {/* PdfCraft Threaded Review Status Filter */}
+              <div
+                className="grid grid-cols-3 gap-1 p-0.5 rounded-md bg-[#EAE7DF] dark:bg-[#1F222C]"
+                role="tablist"
+                aria-label="按解决状态筛选批注"
+              >
+                {(
+                  [
+                    { id: 'all', label: '全部' },
+                    { id: 'open', label: '未解决' },
+                    { id: 'resolved', label: '已解决' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={reviewFilter === f.id}
+                    onClick={() => setReviewFilter(f.id)}
+                    className={`py-0.5 text-[11px] font-medium rounded transition-colors ${
+                      reviewFilter === f.id
+                        ? 'bg-white dark:bg-[#14161B] text-[#1C1B18] dark:text-white shadow-2xs'
+                        : 'text-[#66635B] dark:text-[#8E95A5]'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
               </div>
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto p-2.5 space-y-2">
-              {annotations.length === 0 ? (
-                <p className="px-1 py-6 text-xs text-[#8A867D] dark:text-[#747B8C] leading-relaxed">
-                  尚未添加批注。可使用上方悬浮工具栏绘制画笔、高亮、箭头、图形、文字与评注，或在「选择」模式下直接划词高亮。
-                </p>
-              ) : (
-                [...annotations]
+              {(() => {
+                const filtered = filterAnnotationsByReviewStatus(annotations, reviewFilter);
+                if (filtered.length === 0) {
+                  return (
+                    <p className="px-1 py-6 text-xs text-[#8A867D] dark:text-[#747B8C] leading-relaxed">
+                      {annotations.length === 0
+                        ? '尚未添加批注。可使用悬浮工具栏绘制高亮、评注、手写签名，或在「选择」模式下划词高亮。'
+                        : '当前筛选条件下暂无批注。'}
+                    </p>
+                  );
+                }
+
+                return [...filtered]
                   .sort((a, b) => a.pageNumber - b.pageNumber || a.createdAt - b.createdAt)
                   .map((ann) => {
                     const kindLabelMap: Record<PdfAnnotation['kind'], string> = {
@@ -1616,11 +1942,24 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                       ellipse: '椭圆',
                       note: '评注',
                       text: '文字',
+                      signature: '签名',
                     };
+                    const isThreadable =
+                      ann.kind === 'note' ||
+                      ann.kind === 'highlight' ||
+                      ann.kind === 'underline';
+                    const isResolved = isThreadable && Boolean(ann.resolved);
+                    const replies = isThreadable ? ann.replies ?? [] : [];
+                    const isReplyingHere = replyTargetId === ann.id;
+
                     return (
                       <div
                         key={ann.id}
-                        className="rounded-lg border border-[#E5E2D9] dark:border-[#262A35] bg-white dark:bg-[#1B1E26] p-2.5 space-y-1.5"
+                        className={`rounded-lg border p-2.5 space-y-1.5 transition-colors ${
+                          isResolved
+                            ? 'border-[#E5E2D9]/80 dark:border-[#242834] bg-[#F7F6F1] dark:bg-[#171920] opacity-80'
+                            : 'border-[#E5E2D9] dark:border-[#262A35] bg-white dark:bg-[#1B1E26]'
+                        }`}
                       >
                         <div className="flex items-center justify-between gap-2 text-[11px]">
                           <button
@@ -1644,16 +1983,38 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                             />
                             <span>
                               P{ann.pageNumber} · {kindLabelMap[ann.kind]}
+                              {isResolved ? ' · 已解决' : ''}
                             </span>
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteAnnotation(ann.id)}
-                            aria-label="删除此条批注"
-                            className="p-0.5 text-[#8A867D] hover:text-rose-600"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
+                          <div className="flex items-center gap-1">
+                            {isThreadable && (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleCommentResolved(ann.id)}
+                                aria-label={isResolved ? '重新打开此批注' : '标记此批注为已解决'}
+                                title={isResolved ? '重新打开' : '标记已解决'}
+                                className={`p-0.5 rounded ${
+                                  isResolved
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : 'text-[#8A867D] hover:text-emerald-600'
+                                }`}
+                              >
+                                {isResolved ? (
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                ) : (
+                                  <Circle className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteAnnotation(ann.id)}
+                              aria-label="删除此条批注"
+                              className="p-0.5 text-[#8A867D] hover:text-rose-600"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
                         </div>
 
                         {(ann.kind === 'highlight' || ann.kind === 'underline') &&
@@ -1672,19 +2033,105 @@ export const PdfReader: React.FC<PdfReaderProps> = ({
                           <p className="text-xs text-[#1C1B18] dark:text-[#ECEEF2] leading-relaxed break-words">
                             {ann.comment}
                           </p>
+                        ) : ann.kind === 'signature' ? (
+                          <p className="text-[11px] text-[#5C5952] dark:text-[#AEB5C4]">
+                            {ann.typedText
+                              ? `文字签名：${ann.typedText}`
+                              : `矢量手写签名（${ann.strokes.length} 笔）`}
+                          </p>
                         ) : ann.kind === 'pen' ? (
                           <p className="text-[11px] text-[#8A867D] dark:text-[#747B8C]">
                             自由手绘轨迹（{ann.points.length} 点）
                           </p>
                         ) : null}
+
+                        {/* Threaded Replies List */}
+                        {replies.length > 0 && (
+                          <div className="pt-1.5 mt-1 border-t border-[#ECE9E0] dark:border-[#262A35] space-y-1">
+                            {replies.map((rep) => (
+                              <div
+                                key={rep.id}
+                                className="text-[11px] leading-snug text-[#4E4B44] dark:text-[#C2C8D6]"
+                              >
+                                <span className="font-medium text-[#1C1B18] dark:text-white">
+                                  {rep.author}：
+                                </span>
+                                <span>{rep.text}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        {isThreadable && (
+                          <div className="pt-1">
+                            {isReplyingHere ? (
+                              <form
+                                className="flex items-center gap-1"
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  if (!replyDraft.trim()) return;
+                                  handleAddCommentReply(ann.id, replyDraft);
+                                  setReplyDraft('');
+                                  setReplyTargetId(null);
+                                }}
+                              >
+                                <input
+                                  autoFocus
+                                  type="text"
+                                  aria-label="输入串式回复内容"
+                                  value={replyDraft}
+                                  onChange={(e) => setReplyDraft(e.target.value)}
+                                  placeholder="输入回复并回车..."
+                                  className="flex-1 min-w-0 px-2 py-1 text-[11px] rounded border border-[#DCD8CD] dark:border-[#2E3240] bg-[#FAF9F6] dark:bg-[#12141A] text-[#1C1B18] dark:text-[#ECEEF2] focus:outline-none focus:border-[#2B6E5C]"
+                                />
+                                <button
+                                  type="submit"
+                                  aria-label="提交回复"
+                                  className="p-1 rounded bg-[#2B6E5C] text-white hover:opacity-90 shrink-0"
+                                >
+                                  <Send className="w-3 h-3" />
+                                </button>
+                              </form>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setReplyTargetId(ann.id);
+                                  setReplyDraft('');
+                                }}
+                                className="text-[11px] text-[#6E6B63] dark:text-[#8E95A5] hover:text-[#2B6E5C] dark:hover:text-[#6EE7B7]"
+                              >
+                                回复 ({replies.length})
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     );
-                  })
-              )}
+                  });
+              })()}
             </div>
           </aside>
         )}
       </div>
+
+      {/* PdfCraft Unified Tools Studio Modal */}
+      {toolsModalOpen && file.pdfBytes && (
+        <PdfToolsModal
+          file={file}
+          currentPage={currentPage}
+          onClose={() => setToolsModalOpen(false)}
+          onApplyPdfBytes={(fileId, nextBytes, pageCount, label) => {
+            onApplyEditedPdf(fileId, nextBytes, pageCount, label);
+          }}
+          onRestoreCheckpoint={(fileId, cp) => {
+            onRestorePdfCheckpoint?.(fileId, cp);
+          }}
+          onPlaceSignature={handlePlaceSignature}
+          onClearWorkspaceAnnotations={() => commitAnnotations([], true)}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 };
@@ -1715,11 +2162,12 @@ const DockIconBtn: React.FC<DockIconBtnProps> = ({ active, label, onClick, child
 
 interface VirtualizedPdfPageProps {
   docKey: string;
-  revision: number;
+  versionKey: string;
   pageNumber: number;
   dimensions: PdfPageDimensions;
   scale: number;
   extraRotation: number;
+  paperTone: PdfPaperTone;
   shouldRender: boolean;
   tool: PdfAnnotationTool;
   color: string;
@@ -1731,17 +2179,20 @@ interface VirtualizedPdfPageProps {
   onAddAnnotation: (ann: PdfAnnotation) => void;
   onUpdateAnnotation: (id: string, patch: Partial<PdfAnnotation>) => void;
   onDeleteAnnotation: (id: string) => void;
+  onAddReply: (id: string, text: string) => void;
+  onToggleResolved: (id: string) => void;
   refCallback: (el: HTMLDivElement | null) => void;
 }
 
 const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
   ({
     docKey,
-    revision,
+    versionKey,
     pageNumber,
     dimensions,
     scale,
     extraRotation,
+    paperTone,
     shouldRender,
     tool,
     color,
@@ -1753,6 +2204,8 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
     onAddAnnotation,
     onUpdateAnnotation,
     onDeleteAnnotation,
+    onAddReply,
+    onToggleResolved,
     refCallback,
   }) => {
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -1763,6 +2216,7 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
     const displayH = isQuarter ? dimensions.width : dimensions.height;
     const cssWidth = Math.max(100, Math.floor(displayW * scale));
     const cssHeight = Math.max(120, Math.floor(displayH * scale));
+    const paperFilter = getPaperToneFilterCss(paperTone);
 
     useEffect(() => {
       const canvas = canvasRef.current;
@@ -1802,7 +2256,7 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
         renderHandle.cancel();
         pdfEngine.clearCanvasMemory(canvas);
       };
-    }, [docKey, revision, pageNumber, scale, extraRotation, shouldRender]);
+    }, [docKey, versionKey, pageNumber, scale, extraRotation, shouldRender]);
 
     return (
       <div
@@ -1815,7 +2269,8 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
       >
         <canvas
           ref={canvasRef}
-          className="block"
+          className="block transition-[filter] duration-150"
+          style={{ filter: paperFilter }}
           aria-label={`PDF 第 ${pageNumber} 页`}
         />
 
@@ -1851,9 +2306,11 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
             annotations={annotations}
             activeNoteId={activeNoteId}
             onSelectNoteId={onSelectNoteId}
-            onAddAnnotation={onAddAnnotation}
+            onAddAnnotation={handleAddAnnotationSafe(onAddAnnotation)}
             onUpdateAnnotation={onUpdateAnnotation}
             onDeleteAnnotation={onDeleteAnnotation}
+            onAddReply={onAddReply}
+            onToggleResolved={onToggleResolved}
           />
         )}
 
@@ -1866,3 +2323,7 @@ const VirtualizedPdfPage: React.FC<VirtualizedPdfPageProps> = React.memo(
     );
   }
 );
+
+function handleAddAnnotationSafe(fn: (ann: PdfAnnotation) => void) {
+  return fn;
+}

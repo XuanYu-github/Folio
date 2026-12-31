@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react';
-import { MessageSquare, Trash2, X } from 'lucide-react';
+import { CheckCircle2, Circle, MessageSquare, Send, Trash2, X } from 'lucide-react';
 import type {
   NormalizedPoint,
   NormalizedRect,
@@ -27,6 +27,8 @@ interface PdfAnnotationLayerProps {
   onAddAnnotation: (ann: PdfAnnotation) => void;
   onUpdateAnnotation: (id: string, patch: Partial<PdfAnnotation>) => void;
   onDeleteAnnotation: (id: string) => void;
+  onAddReply?: (id: string, replyText: string) => void;
+  onToggleResolved?: (id: string) => void;
 }
 
 const SHAPE_TOOLS: ReadonlySet<PdfAnnotationTool> = new Set([
@@ -49,6 +51,8 @@ export const PdfAnnotationLayer: React.FC<PdfAnnotationLayerProps> = ({
   onAddAnnotation,
   onUpdateAnnotation,
   onDeleteAnnotation,
+  onAddReply,
+  onToggleResolved,
 }) => {
   const layerRef = useRef<HTMLDivElement | null>(null);
   const [draftPoints, setDraftPoints] = useState<NormalizedPoint[] | null>(null);
@@ -56,6 +60,7 @@ export const PdfAnnotationLayer: React.FC<PdfAnnotationLayerProps> = ({
     start: NormalizedPoint;
     current: NormalizedPoint;
   } | null>(null);
+  const [popoverReplyDraft, setPopoverReplyDraft] = useState<string>('');
   const erasingRef = useRef(false);
 
   const pageAnnotations = annotations.filter((a) => a.pageNumber === pageNumber);
@@ -642,6 +647,25 @@ export const PdfAnnotationLayer: React.FC<PdfAnnotationLayerProps> = ({
                       评论评注 · P{pageNumber}
                     </span>
                     <div className="flex items-center gap-1">
+                      {onToggleResolved && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleResolved(note.id)}
+                          aria-label={note.resolved ? '重新打开评注' : '标记为已解决'}
+                          title={note.resolved ? '重新打开' : '标记已解决'}
+                          className={`p-0.5 rounded ${
+                            note.resolved
+                              ? 'text-emerald-600 dark:text-emerald-400'
+                              : 'hover:text-emerald-600'
+                          }`}
+                        >
+                          {note.resolved ? (
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                          ) : (
+                            <Circle className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => {
@@ -670,10 +694,55 @@ export const PdfAnnotationLayer: React.FC<PdfAnnotationLayerProps> = ({
                     onChange={(e) =>
                       onUpdateAnnotation(note.id, { content: e.target.value })
                     }
-                    rows={3}
+                    rows={2}
                     placeholder="写下针对此处内容的想法、疑问或引用..."
                     className="w-full text-xs leading-relaxed p-2 rounded border border-[#E5E3DC] dark:border-[#2B2F3C] bg-[#FAF9F6] dark:bg-[#13151A] text-[#1C1B18] dark:text-[#ECEEF2] focus:outline-none focus:border-[#2B6E5C] resize-none"
                   />
+
+                  {/* Threaded Replies Preview inside On-Page Popover */}
+                  {note.replies && note.replies.length > 0 && (
+                    <div className="space-y-1 pt-1 border-t border-[#ECE9E0] dark:border-[#252834] max-h-24 overflow-y-auto">
+                      {note.replies.map((rep) => (
+                        <div
+                          key={rep.id}
+                          className="text-[11px] leading-snug text-[#4E4B44] dark:text-[#C2C8D6]"
+                        >
+                          <span className="font-medium text-[#1C1B18] dark:text-white">
+                            {rep.author}：
+                          </span>
+                          <span>{rep.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {onAddReply && (
+                    <form
+                      className="flex items-center gap-1 pt-1"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        if (!popoverReplyDraft.trim()) return;
+                        onAddReply(note.id, popoverReplyDraft);
+                        setPopoverReplyDraft('');
+                      }}
+                    >
+                      <input
+                        type="text"
+                        aria-label="回复此评注"
+                        value={popoverReplyDraft}
+                        onChange={(e) => setPopoverReplyDraft(e.target.value)}
+                        placeholder="添加回复..."
+                        className="flex-1 min-w-0 px-2 py-1 text-[11px] rounded border border-[#E5E3DC] dark:border-[#2B2F3C] bg-[#FAF9F6] dark:bg-[#13151A] text-[#1C1B18] dark:text-[#ECEEF2] focus:outline-none focus:border-[#2B6E5C]"
+                      />
+                      <button
+                        type="submit"
+                        aria-label="发送回复"
+                        className="p-1 rounded bg-[#2B6E5C] text-white hover:opacity-90 shrink-0"
+                      >
+                        <Send className="w-3 h-3" />
+                      </button>
+                    </form>
+                  )}
                 </div>
               )}
             </div>
@@ -749,6 +818,105 @@ export const PdfAnnotationLayer: React.FC<PdfAnnotationLayerProps> = ({
             </div>
           );
         })}
+
+      {/* Draggable PdfCraft Signature Stamps */}
+      {pageAnnotations
+        .filter((a): a is Extract<PdfAnnotation, { kind: 'signature' }> => a.kind === 'signature')
+        .map((sig) => (
+          <div
+            key={sig.id}
+            data-annotation-ui="true"
+            data-testid={`pdf-signature-${sig.id}`}
+            style={{
+              left: `${sig.x * 100}%`,
+              top: `${sig.y * 100}%`,
+              width: `${sig.width * 100}%`,
+              height: `${sig.height * 100}%`,
+            }}
+            onPointerDown={(e) => {
+              if (e.button !== 0) return;
+              e.stopPropagation();
+              if (tool === 'eraser') {
+                onDeleteAnnotation(sig.id);
+                return;
+              }
+              const layerEl = layerRef.current;
+              if (!layerEl) return;
+              const layerRect = layerEl.getBoundingClientRect();
+              const startX = e.clientX;
+              const startY = e.clientY;
+              const origX = sig.x;
+              const origY = sig.y;
+
+              const onMove = (me: PointerEvent) => {
+                const dx = (me.clientX - startX) / Math.max(1, layerRect.width);
+                const dy = (me.clientY - startY) / Math.max(1, layerRect.height);
+                onUpdateAnnotation(sig.id, {
+                  x: clamp01(Math.min(1 - sig.width, origX + dx)),
+                  y: clamp01(Math.min(1 - sig.height, origY + dy)),
+                });
+              };
+              const onUp = () => {
+                window.removeEventListener('pointermove', onMove);
+                window.removeEventListener('pointerup', onUp);
+              };
+              window.addEventListener('pointermove', onMove);
+              window.addEventListener('pointerup', onUp);
+            }}
+            className="group absolute pointer-events-auto cursor-move rounded border border-transparent hover:border-[#2B6E5C]/55 hover:bg-white/40 transition-colors flex items-center justify-center select-none"
+          >
+            {sig.typedText ? (
+              <svg
+                viewBox="0 0 260 64"
+                preserveAspectRatio="xMidYMid meet"
+                className="w-full h-full pointer-events-none"
+                aria-label={`文字签名：${sig.typedText}`}
+              >
+                <text
+                  x="130"
+                  y="44"
+                  textAnchor="middle"
+                  fill={sig.color}
+                  fontFamily="Georgia, 'Times New Roman', serif"
+                  fontStyle="italic"
+                  fontSize="30"
+                >
+                  {sig.typedText}
+                </text>
+              </svg>
+            ) : (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="none"
+                className="w-full h-full pointer-events-none"
+              >
+                {sig.strokes.map((stroke, idx) => (
+                  <polyline
+                    key={idx}
+                    points={stroke.map((p) => `${p.x * 100},${p.y * 100}`).join(' ')}
+                    fill="none"
+                    stroke={sig.color}
+                    strokeWidth={sig.strokeWidth}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                ))}
+              </svg>
+            )}
+
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDeleteAnnotation(sig.id);
+              }}
+              aria-label="删除签名"
+              className="opacity-0 group-hover:opacity-100 absolute -top-2.5 -right-2.5 w-5 h-5 rounded-full bg-white dark:bg-[#1A1D24] border border-[#DCD8CD] dark:border-[#2E3240] text-[#5C5952] hover:text-rose-600 flex items-center justify-center shadow-xs transition-opacity"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        ))}
     </div>
   );
 };

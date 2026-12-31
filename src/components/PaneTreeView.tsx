@@ -3,12 +3,15 @@ import {
   BookMarked,
   BookOpen,
   Columns2,
+  FileCode2,
+  FileImage,
   FileText,
   FolderOpen,
   MoonStar,
   Plus,
   Presentation,
   Rows2,
+  Shapes,
   Table2,
   X,
 } from 'lucide-react';
@@ -18,6 +21,7 @@ import type {
   LeafPaneNode,
   PaneNode,
   PdfAnnotation,
+  PdfRevisionCheckpoint,
   SplitDirection,
   TabViewSnapshot,
   WorkspaceFile,
@@ -28,6 +32,8 @@ import { EbookReader } from './EbookReader';
 import { DocxPreviewer } from './DocxPreviewer';
 import { PptxPreviewer } from './PptxPreviewer';
 import { CsvViewer } from './CsvViewer';
+import { CodeSvgEditor } from './CodeSvgEditor';
+import { ImagePreviewer } from './ImagePreviewer';
 
 interface PaneTreeViewProps {
   node: PaneNode;
@@ -36,6 +42,7 @@ interface PaneTreeViewProps {
   filesById: Record<string, WorkspaceFile>;
   syncScrollState: { sourceTabId: string; ratio: number; seq: number } | null;
   headingScrollRequest: { fileId: string; headingId: string; seq: number } | null;
+  lineJumpRequest?: { fileId: string; line: number; seq: number } | null;
   pdfJumpRequest: { fileId: string; page: number; seq: number } | null;
   documentSectionRequest: { fileId: string; targetIndex: number; seq: number } | null;
   onFocusPane: (paneId: string) => void;
@@ -52,9 +59,16 @@ interface PaneTreeViewProps {
   onUpdateSnapshot: (tabId: string, patch: Partial<TabViewSnapshot>) => void;
   onEmitSyncScroll: (sourceTabId: string, ratio: number) => void;
   onChangeMarkdown: (fileId: string, content: string) => void;
+  onChangeTextContent?: (fileId: string, content: string) => void;
   onSaveFile: (fileId: string) => void;
   onPdfLoaded: (fileId: string, pageCount: number) => void;
-  onApplyEditedPdf: (fileId: string, nextBytes: Uint8Array, pageCount: number) => void;
+  onApplyEditedPdf: (
+    fileId: string,
+    nextBytes: Uint8Array,
+    pageCount: number,
+    checkpointLabel?: string
+  ) => void;
+  onRestorePdfCheckpoint?: (fileId: string, checkpoint: PdfRevisionCheckpoint) => void;
   onUpdateAnnotations: (fileId: string, annotations: PdfAnnotation[]) => void;
   onExportAnnotationsNote: (title: string, markdown: string) => void;
   onOpenExtractedPdf: (name: string, bytes: Uint8Array) => void;
@@ -97,6 +111,24 @@ function renderTabKindIcon(kind: FileKind, isHibernated: boolean): React.ReactNo
       return (
         <Table2
           className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#0F766E] dark:text-[#2DD4BF]'}`}
+        />
+      );
+    case 'code':
+      return (
+        <FileCode2
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#7C3AED] dark:text-[#C084FC]'}`}
+        />
+      );
+    case 'svg':
+      return (
+        <Shapes
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#B45309] dark:text-[#FBBF24]'}`}
+        />
+      );
+    case 'image':
+      return (
+        <FileImage
+          className={`w-3.5 h-3.5 shrink-0 ${muted || 'text-[#0369A1] dark:text-[#38BDF8]'}`}
         />
       );
     default:
@@ -186,6 +218,7 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
   filesById,
   syncScrollState,
   headingScrollRequest,
+  lineJumpRequest,
   pdfJumpRequest,
   documentSectionRequest,
   onFocusPane,
@@ -196,9 +229,11 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
   onUpdateSnapshot,
   onEmitSyncScroll,
   onChangeMarkdown,
+  onChangeTextContent,
   onSaveFile,
   onPdfLoaded,
   onApplyEditedPdf,
+  onRestorePdfCheckpoint,
   onUpdateAnnotations,
   onExportAnnotationsNote,
   onOpenExtractedPdf,
@@ -236,6 +271,11 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
     headingScrollRequest &&
     headingScrollRequest.fileId === activeFile.id
       ? headingScrollRequest
+      : null;
+
+  const lineJumpForActive =
+    activeFile && lineJumpRequest && lineJumpRequest.fileId === activeFile.id
+      ? lineJumpRequest
       : null;
 
   const pdfJumpForActive =
@@ -468,14 +508,16 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
             snapshot={activeTab.viewSnapshot}
             externalScrollRatio={externalSyncForActiveTab}
             scrollToHeadingRequest={headingReqForActive}
+            jumpToLineRequest={lineJumpForActive}
             onChangeContent={onChangeMarkdown}
             onSaveFile={onSaveFile}
             onUpdateSnapshot={onUpdateSnapshot}
             onEmitSyncScroll={onEmitSyncScroll}
+            onNotify={onNotify}
           />
         ) : activeFile.kind === 'pdf' ? (
           <PdfReader
-            key={`${activeTab.id}-${activeFile.revision}`}
+            key={activeTab.id}
             file={activeFile}
             tabId={activeTab.id}
             snapshot={activeTab.viewSnapshot}
@@ -485,6 +527,7 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
             onEmitSyncScroll={onEmitSyncScroll}
             onPdfLoaded={onPdfLoaded}
             onApplyEditedPdf={onApplyEditedPdf}
+            onRestorePdfCheckpoint={onRestorePdfCheckpoint}
             onUpdateAnnotations={onUpdateAnnotations}
             onExportAnnotationsNote={onExportAnnotationsNote}
             onOpenExtractedPdf={onOpenExtractedPdf}
@@ -527,6 +570,18 @@ const LeafPaneView: React.FC<LeafPaneViewProps> = ({
             onUpdateSnapshot={onUpdateSnapshot}
             onOutlineReady={onOutlineReady}
           />
+        ) : activeFile.kind === 'code' || activeFile.kind === 'svg' ? (
+          <CodeSvgEditor
+            key={activeTab.id}
+            file={activeFile}
+            isActivePane={isFocused}
+            jumpToLineRequest={lineJumpForActive}
+            onChangeTextContent={(fid, txt) => onChangeTextContent?.(fid, txt)}
+            onSaveFile={onSaveFile}
+            onNotify={onNotify}
+          />
+        ) : activeFile.kind === 'image' ? (
+          <ImagePreviewer key={`${activeTab.id}-${activeFile.revision}`} file={activeFile} />
         ) : (
           <CsvViewer
             key={`${activeTab.id}-${activeFile.revision}`}

@@ -6,11 +6,14 @@ export type FileKind =
   | 'txt'
   | 'docx'
   | 'pptx'
-  | 'csv';
+  | 'csv'
+  | 'code'
+  | 'svg'
+  | 'image';
 
 export type AnnotationDockPosition = 'top' | 'bottom' | 'left' | 'right';
 
-export type SidebarTab = 'files' | 'outline' | 'thumbnails';
+export type SidebarTab = 'files' | 'outline' | 'thumbnails' | 'search';
 
 export type SplitDirection = 'horizontal' | 'vertical';
 
@@ -24,6 +27,12 @@ export interface CropBoxRect {
   height: number;
 }
 
+export type MarkdownViewMode = 'live' | 'split' | 'raw' | 'diff';
+
+export type PdfReadingMode = 'continuous' | 'single' | 'two-page' | 'reflow';
+
+export type PdfPaperTone = 'original' | 'sepia' | 'dark';
+
 export interface TabViewSnapshot {
   /** Current 1-based page number for PDFs */
   page: number;
@@ -33,8 +42,14 @@ export interface TabViewSnapshot {
   scrollRatio: number;
   /** Zoom scale (1.0 = 100%) for PDFs */
   zoom: number;
-  /** Raw source mode toggle for Markdown */
+  /** Raw source mode toggle for Markdown (legacy compat) */
   isSourceMode?: boolean;
+  /** Ferrite & Winc Markdown view mode: live, split, raw, or side-by-side diff */
+  markdownViewMode?: MarkdownViewMode;
+  /** PdfCraft-style PDF reading layout mode */
+  pdfReadingMode?: PdfReadingMode;
+  /** PdfCraft-style non-destructive paper tone appearance */
+  pdfPaperTone?: PdfPaperTone;
   /** PDF page editor mode toggle */
   isPageEditorOpen?: boolean;
 }
@@ -66,6 +81,13 @@ export interface NormalizedPoint {
   y: number;
 }
 
+export interface PdfCommentReply {
+  id: string;
+  author: string;
+  text: string;
+  createdAt: number;
+}
+
 export interface PdfHighlightAnnotation {
   id: string;
   kind: 'highlight' | 'underline';
@@ -75,6 +97,8 @@ export interface PdfHighlightAnnotation {
   opacity?: number;
   quotedText?: string;
   comment?: string;
+  replies?: PdfCommentReply[];
+  resolved?: boolean;
   createdAt: number;
 }
 
@@ -109,6 +133,8 @@ export interface PdfNoteAnnotation {
   y: number;
   color: string;
   content: string;
+  replies?: PdfCommentReply[];
+  resolved?: boolean;
   createdAt: number;
 }
 
@@ -124,12 +150,81 @@ export interface PdfFreeTextAnnotation {
   createdAt: number;
 }
 
+export interface PdfSignatureAnnotation {
+  id: string;
+  kind: 'signature';
+  pageNumber: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  strokes: NormalizedPoint[][];
+  typedText?: string;
+  color: string;
+  strokeWidth: number;
+  createdAt: number;
+}
+
 export type PdfAnnotation =
   | PdfHighlightAnnotation
   | PdfPenAnnotation
   | PdfShapeAnnotation
   | PdfNoteAnnotation
-  | PdfFreeTextAnnotation;
+  | PdfFreeTextAnnotation
+  | PdfSignatureAnnotation;
+
+export interface PdfMetadataEditable {
+  title: string;
+  author: string;
+  subject: string;
+  keywords: string;
+  creator: string;
+}
+
+export interface PdfDocumentProperties extends PdfMetadataEditable {
+  producer: string;
+  pageCount: number;
+  pageSizeLabel: string;
+  fileSizeBytes: number;
+  formFieldCount: number;
+  hasOutlines: boolean;
+  embeddedAnnotationCount: number;
+  creationDate?: string;
+  modificationDate?: string;
+}
+
+export interface PdfFormFieldInfo {
+  name: string;
+  kind: 'text' | 'checkbox' | 'dropdown' | 'radio' | 'unknown';
+  value: string | boolean;
+  options?: string[];
+  readOnly: boolean;
+}
+
+export interface PdfWatermarkOptions {
+  watermarkText: string;
+  watermarkColor: string;
+  watermarkOpacity: number;
+  watermarkAngle: number;
+  watermarkFontSize: number;
+  headerText: string;
+  footerText: string;
+  includePageNumbers: boolean;
+}
+
+export interface PdfSanitizeOptions {
+  stripMetadata: boolean;
+  flattenForms: boolean;
+  stripEmbeddedAnnotations: boolean;
+}
+
+export interface PdfRevisionCheckpoint {
+  id: string;
+  label: string;
+  timestamp: number;
+  pageCount: number;
+  bytes: Uint8Array;
+}
 
 export interface DocumentOutlineItem {
   id: string;
@@ -151,14 +246,20 @@ export interface WorkspaceFile {
   markdownContent?: string;
   /** Present for PDF files */
   pdfBytes?: Uint8Array;
-  /** Present for binary multi-format documents (EPUB, DOCX, PPTX) */
+  /** Present for binary multi-format documents (EPUB, DOCX, PPTX, Images) */
   rawBytes?: Uint8Array;
-  /** Present for text-based multi-format documents (FB2, TXT, CSV/TSV) */
+  /** Optional MIME type for image previews */
+  mimeType?: string;
+  /** Present for text-based multi-format documents (FB2, TXT, CSV/TSV, Code, SVG) */
   textContent?: string;
+  /** Last saved or initial text baseline for Winc side-by-side diff view */
+  originalContent?: string;
   /** Total page count for PDFs once loaded */
   pdfPageCount?: number;
-  /** PDF highlights, underlines, freehand ink, shapes, sticky notes, and text callouts */
+  /** PDF highlights, underlines, freehand ink, shapes, sticky notes, signatures, and text callouts */
   annotations?: PdfAnnotation[];
+  /** Non-destructive PdfCraft-style revision snapshots for 1-click rollback */
+  pdfCheckpoints?: PdfRevisionCheckpoint[];
   /** Optional Web File System Access API handle for direct local save */
   fileHandle?: FileSystemFileHandle;
   /** Optional Tauri native path for future desktop adapter */
@@ -169,7 +270,7 @@ export interface WorkspaceFile {
   updatedAt: number;
   /** Whether built-in sample document */
   isSample?: boolean;
-  /** Version counter bumped whenever PDF bytes are replaced by page editor */
+  /** Version counter bumped whenever PDF bytes are replaced by page editor or PdfCraft tools */
   revision: number;
 }
 

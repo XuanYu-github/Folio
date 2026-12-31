@@ -217,6 +217,15 @@ export function hitTestAnnotation(
       if (Math.min(nearTop, nearBottom, nearLeft, nearRight) <= tolerance) {
         return ann;
       }
+    } else if (ann.kind === 'signature') {
+      if (
+        x >= ann.x - 0.008 &&
+        x <= ann.x + ann.width + 0.008 &&
+        y >= ann.y - 0.008 &&
+        y <= ann.y + ann.height + 0.008
+      ) {
+        return ann;
+      }
     } else if (ann.kind === 'ellipse') {
       const box = normalizeBoxFromPoints(ann.start, ann.end);
       const rx = box.width / 2;
@@ -275,7 +284,7 @@ export function detectPaperSizeLabel(widthPt: number, heightPt: number): string 
 }
 
 /**
- * Generates a structured Markdown reading-notes digest from PDF highlights, comments, shapes, and callouts.
+ * Generates a structured Markdown reading-notes digest from PDF highlights, threaded comments, shapes, signatures, and callouts.
  */
 export function exportAnnotationsToMarkdown(
   pdfFileName: string,
@@ -302,21 +311,38 @@ export function exportAnnotationsToMarkdown(
 
     if (ann.kind === 'highlight' || ann.kind === 'underline') {
       const label = ann.kind === 'highlight' ? '高亮摘录' : '下划线标注';
+      const statusSuffix = ann.resolved ? '（已解决）' : '';
       if (ann.quotedText) {
         lines.push(`> ${ann.quotedText.replace(/\n+/g, ' ')}`);
         lines.push('');
       } else {
-        lines.push(`- **${label}**（第 ${ann.pageNumber} 页区域标注）`);
+        lines.push(`- **${label}${statusSuffix}**（第 ${ann.pageNumber} 页区域标注）`);
       }
       if (ann.comment) {
-        lines.push(`- 评注：${ann.comment}`);
-        lines.push('');
+        lines.push(`- 评注${statusSuffix}：${ann.comment}`);
       }
+      if (ann.replies && ann.replies.length > 0) {
+        for (const r of ann.replies) {
+          lines.push(`  - 回复（${r.author}）：${r.text}`);
+        }
+      }
+      lines.push('');
     } else if (ann.kind === 'note') {
-      lines.push(`- **评论评注**：${ann.content || '（空评注）'}`);
+      const statusSuffix = ann.resolved ? '（已解决）' : '';
+      lines.push(`- **评论评注${statusSuffix}**：${ann.content || '（空评注）'}`);
+      if (ann.replies && ann.replies.length > 0) {
+        for (const r of ann.replies) {
+          lines.push(`  - 回复（${r.author}）：${r.text}`);
+        }
+      }
       lines.push('');
     } else if (ann.kind === 'text') {
       lines.push(`- **文字标注**：${ann.content || '（空文本）'}`);
+      lines.push('');
+    } else if (ann.kind === 'signature') {
+      lines.push(
+        `- **手写签名**：${ann.typedText ? `“${ann.typedText}”` : `矢量手绘签名（${ann.strokes.length} 笔）`}`
+      );
       lines.push('');
     } else if (ann.kind === 'pen') {
       lines.push(`- **手绘标记**（自由画笔轨迹，${ann.points.length} 个采样点）`);

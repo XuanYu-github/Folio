@@ -2,10 +2,14 @@ import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import {
   PDFArray,
+  PDFCheckBox,
   PDFDocument,
+  PDFDropdown,
   PDFHexString,
   PDFName,
   PDFNumber,
+  PDFRadioGroup,
+  PDFTextField,
   StandardFonts,
   degrees,
   rgb,
@@ -13,16 +17,23 @@ import {
 import type {
   CropBoxRect,
   PdfAnnotation,
+  PdfDocumentProperties,
+  PdfFormFieldInfo,
+  PdfMetadataEditable,
   PdfOutlineItem,
   PdfOutlineResult,
   PdfPageDescriptor,
+  PdfSanitizeOptions,
+  PdfWatermarkOptions,
 } from '../types';
 import { buildFallbackOutlineFromPageLines } from '../utils/pdfOutlineUtils';
 import {
   computeArrowHeadPoints,
+  detectPaperSizeLabel,
   hexToRgbNormalized,
   normalizeBoxFromPoints,
 } from '../utils/pdfAnnotations';
+import { formatHeaderFooterTemplate, parseKeywordsCsv } from '../utils/pdfCraftUtils';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
 
@@ -98,6 +109,25 @@ export interface IPdfEngine {
   ): Promise<Uint8Array>;
   mergePdfs(pdfBytesList: Uint8Array[]): Promise<Uint8Array>;
   bakeAnnotationsIntoPdf(bytes: Uint8Array, annotations: PdfAnnotation[]): Promise<Uint8Array>;
+  inspectDocumentInfo(bytes: Uint8Array): Promise<PdfDocumentProperties>;
+  updateDocumentMetadata(
+    bytes: Uint8Array,
+    patch: Partial<PdfMetadataEditable>
+  ): Promise<Uint8Array>;
+  inspectFormFields(bytes: Uint8Array): Promise<PdfFormFieldInfo[]>;
+  applyFormFieldValues(
+    bytes: Uint8Array,
+    values: Record<string, string | boolean>,
+    flatten?: boolean
+  ): Promise<Uint8Array>;
+  applyWatermarkAndHeaderFooter(
+    bytes: Uint8Array,
+    options: PdfWatermarkOptions
+  ): Promise<Uint8Array>;
+  sanitizePdf(
+    bytes: Uint8Array,
+    options: PdfSanitizeOptions
+  ): Promise<{ bytes: Uint8Array; removedSummary: string[] }>;
   generateSamplePdf(): Promise<Uint8Array>;
 }
 
@@ -678,6 +708,39 @@ class WebPdfEngine implements IPdfEngine {
         const cx = ann.x * pw;
         const cy = (1 - ann.y) * ph;
         page.drawCircle({ x: cx, y: cy, size: 7, color, opacity: 0.92 });
+      } else if (ann.kind === 'signature') {
+        const boxX = ann.x * pw;
+        const boxW = ann.width * pw;
+        const boxH = ann.height * ph;
+        const boxTopY = (1 - ann.y) * ph;
+        const boxBottomY = boxTopY - boxH;
+
+        if (ann.typedText && ann.typedText.trim()) {
+          const italicFont = await doc.embedFont(StandardFonts.TimesRomanBoldItalic);
+          const ascii = ann.typedText.replace(/[^\x20-\x7E]/g, '').trim() || 'Signed';
+          const size = Math.max(12, Math.min(28, boxH * 0.52));
+          page.drawText(ascii, {
+            x: boxX + 6,
+            y: boxBottomY + boxH * 0.34,
+            size,
+            font: italicFont,
+            color,
+          });
+        } else {
+          for (const stroke of ann.strokes) {
+            for (let i = 0; i < stroke.length - 1; i += 1) {
+              const a = stroke[i];
+              const bPt = stroke[i + 1];
+              page.drawLine({
+                start: { x: boxX + a.x * boxW, y: boxTopY - a.y * boxH },
+                end: { x: boxX + bPt.x * boxW, y: boxTopY - bPt.y * boxH },
+                thickness: Math.max(1.2, ann.strokeWidth * 0.75),
+                color,
+                opacity: 0.95,
+              });
+            }
+          }
+        }
       } else if (ann.kind === 'text' && ann.content.trim()) {
         // Embed ASCII-safe text callout cleanly (non-ASCII preserved in app metadata & Markdown export)
         const asciiText = ann.content.replace(/[^\x20-\x7E]/g, '').trim();
@@ -694,6 +757,281 @@ class WebPdfEngine implements IPdfEngine {
     }
 
     return doc.save();
+  }
+
+  async inspectDocumentInfo(bytes: Uint8Array): Promise<PdfDocumentProperties> {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const pages = doc.getPages();
+    const firstSize = pages[0]?.getSize() ?? { width: 595.28, height: 841.89 };
+
+    let formFieldCount = 0;
+    try {
+      formFieldCount = doc.getForm().getFields().length;
+    } catch {
+      formFieldCount = 0;
+    }
+
+    let embeddedAnnotationCount = 0;
+    for (const p of pages) {
+      const annots = p.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+      if (annots) embeddedAnnotationCount += annots.size();
+    }
+
+    const hasOutlines = Boolean(doc.catalog.get(PDFName.of('Outlines')));
+    const created = doc.getCreationDate();
+    const modified = doc.getModificationDate();
+
+    return {
+      title: doc.getTitle() ?? '',
+      author: doc.getAuthor() ?? '',
+      subject: doc.getSubject() ?? '',
+      keywords: doc.getKeywords() ?? '',
+      creator: doc.getCreator() ?? '',
+      producer: doc.getProducer() ?? '',
+      pageCount: pages.length,
+      pageSizeLabel: detectPaperSizeLabel(firstSize.width, firstSize.height),
+      fileSizeBytes: bytes.byteLength,
+      formFieldCount,
+      hasOutlines,
+      embeddedAnnotationCount,
+      creationDate: created ? created.toISOString().slice(0, 10) : undefined,
+      modificationDate: modified ? modified.toISOString().slice(0, 10) : undefined,
+    };
+  }
+
+  async updateDocumentMetadata(
+    bytes: Uint8Array,
+    patch: Partial<PdfMetadataEditable>
+  ): Promise<Uint8Array> {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    if (patch.title !== undefined) doc.setTitle(patch.title);
+    if (patch.author !== undefined) doc.setAuthor(patch.author);
+    if (patch.subject !== undefined) doc.setSubject(patch.subject);
+    if (patch.keywords !== undefined) doc.setKeywords(parseKeywordsCsv(patch.keywords));
+    if (patch.creator !== undefined) doc.setCreator(patch.creator);
+    doc.setModificationDate(new Date());
+    return doc.save();
+  }
+
+  async inspectFormFields(bytes: Uint8Array): Promise<PdfFormFieldInfo[]> {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    try {
+      const form = doc.getForm();
+      const fields = form.getFields();
+      return fields.map((field) => {
+        const name = field.getName();
+        const readOnly = field.isReadOnly();
+        if (field instanceof PDFTextField) {
+          return {
+            name,
+            kind: 'text' as const,
+            value: field.getText() ?? '',
+            readOnly,
+          };
+        }
+        if (field instanceof PDFCheckBox) {
+          return {
+            name,
+            kind: 'checkbox' as const,
+            value: field.isChecked(),
+            readOnly,
+          };
+        }
+        if (field instanceof PDFDropdown) {
+          const selected = field.getSelected();
+          return {
+            name,
+            kind: 'dropdown' as const,
+            value: selected[0] ?? '',
+            options: field.getOptions(),
+            readOnly,
+          };
+        }
+        if (field instanceof PDFRadioGroup) {
+          return {
+            name,
+            kind: 'radio' as const,
+            value: field.getSelected() ?? '',
+            options: field.getOptions(),
+            readOnly,
+          };
+        }
+        return {
+          name,
+          kind: 'unknown' as const,
+          value: '',
+          readOnly,
+        };
+      });
+    } catch {
+      return [];
+    }
+  }
+
+  async applyFormFieldValues(
+    bytes: Uint8Array,
+    values: Record<string, string | boolean>,
+    flatten = false
+  ): Promise<Uint8Array> {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const form = doc.getForm();
+    const fields = form.getFields();
+
+    for (const field of fields) {
+      const name = field.getName();
+      if (!(name in values) || field.isReadOnly()) continue;
+      const val = values[name];
+      try {
+        if (field instanceof PDFTextField && typeof val === 'string') {
+          const safeAscii = val.replace(/[^\x20-\x7E]/g, '').trim() || val.replace(/[^\x20-\x7E]/g, '');
+          field.setText(safeAscii);
+        } else if (field instanceof PDFCheckBox && typeof val === 'boolean') {
+          if (val) field.check();
+          else field.uncheck();
+        } else if (field instanceof PDFDropdown && typeof val === 'string' && val) {
+          field.select(val);
+        } else if (field instanceof PDFRadioGroup && typeof val === 'string' && val) {
+          field.select(val);
+        }
+      } catch {
+        // Ignore incompatible individual field assignment
+      }
+    }
+
+    if (flatten) {
+      try {
+        form.flatten();
+      } catch {
+        // Ignore flatten errors on exotic fields
+      }
+    }
+    doc.setModificationDate(new Date());
+    return doc.save();
+  }
+
+  async applyWatermarkAndHeaderFooter(
+    bytes: Uint8Array,
+    options: PdfWatermarkOptions
+  ): Promise<Uint8Array> {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const pages = doc.getPages();
+    const total = pages.length;
+    const boldFont = await doc.embedFont(StandardFonts.HelveticaBold);
+    const regularFont = await doc.embedFont(StandardFonts.Helvetica);
+
+    const { r, g, b } = hexToRgbNormalized(options.watermarkColor || '#3B5BDB');
+    const wmColor = rgb(r, g, b);
+    const hfColor = rgb(0.38, 0.37, 0.35);
+
+    const wmAscii = options.watermarkText.replace(/[^\x20-\x7E]/g, '').trim();
+    const rawHeader = options.headerText.replace(/[^\x20-\x7E]/g, '').trim();
+    const rawFooter = options.footerText.replace(/[^\x20-\x7E]/g, '').trim();
+
+    pages.forEach((page, idx) => {
+      const pageNumber = idx + 1;
+      const { width: pw, height: ph } = page.getSize();
+
+      if (wmAscii) {
+        const fontSize = Math.max(14, Math.min(96, options.watermarkFontSize || 44));
+        const textWidth = boldFont.widthOfTextAtSize(wmAscii, fontSize);
+        const angleRad = ((options.watermarkAngle ?? -38) * Math.PI) / 180;
+        const cx = pw / 2;
+        const cy = ph / 2;
+        const startX = cx - (textWidth / 2) * Math.cos(angleRad);
+        const startY = cy - (textWidth / 2) * Math.sin(angleRad);
+        page.drawText(wmAscii, {
+          x: startX,
+          y: startY,
+          size: fontSize,
+          font: boldFont,
+          color: wmColor,
+          opacity: Math.max(0.05, Math.min(0.85, options.watermarkOpacity || 0.18)),
+          rotate: degrees(options.watermarkAngle ?? -38),
+        });
+      }
+
+      if (rawHeader) {
+        const headerStr = formatHeaderFooterTemplate(rawHeader, pageNumber, total);
+        const hw = regularFont.widthOfTextAtSize(headerStr, 9);
+        page.drawText(headerStr, {
+          x: (pw - hw) / 2,
+          y: ph - 24,
+          size: 9,
+          font: regularFont,
+          color: hfColor,
+        });
+      }
+
+      const footerParts: string[] = [];
+      if (rawFooter) {
+        footerParts.push(formatHeaderFooterTemplate(rawFooter, pageNumber, total));
+      }
+      if (options.includePageNumbers && !rawFooter.toLowerCase().includes('{page}')) {
+        footerParts.push(`${pageNumber} / ${total}`);
+      }
+      if (footerParts.length > 0) {
+        const footerStr = footerParts.join('  |  ');
+        const fw = regularFont.widthOfTextAtSize(footerStr, 9);
+        page.drawText(footerStr, {
+          x: (pw - fw) / 2,
+          y: 16,
+          size: 9,
+          font: regularFont,
+          color: hfColor,
+        });
+      }
+    });
+
+    doc.setModificationDate(new Date());
+    return doc.save();
+  }
+
+  async sanitizePdf(
+    bytes: Uint8Array,
+    options: PdfSanitizeOptions
+  ): Promise<{ bytes: Uint8Array; removedSummary: string[] }> {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    const removedSummary: string[] = [];
+
+    if (options.stripMetadata) {
+      doc.setTitle('');
+      doc.setAuthor('');
+      doc.setSubject('');
+      doc.setKeywords([]);
+      doc.setCreator('');
+      doc.setProducer('Folio Sanitized Export');
+      removedSummary.push('已清空文档元数据（标题、作者、主题、关键词与创建工具）');
+    }
+
+    if (options.flattenForms) {
+      try {
+        const form = doc.getForm();
+        const count = form.getFields().length;
+        if (count > 0) {
+          form.flatten();
+          removedSummary.push(`已压平 ${count} 个交互式表单字段`);
+        }
+      } catch {
+        // Ignore if no AcroForm
+      }
+    }
+
+    if (options.stripEmbeddedAnnotations) {
+      let stripped = 0;
+      for (const page of doc.getPages()) {
+        const annots = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
+        if (annots && annots.size() > 0) {
+          stripped += annots.size();
+          page.node.delete(PDFName.of('Annots'));
+        }
+      }
+      if (stripped > 0) {
+        removedSummary.push(`已移除 ${stripped} 个底层嵌入批注/控件对象`);
+      }
+    }
+
+    const outBytes = await doc.save();
+    return { bytes: outBytes, removedSummary };
   }
 
   async generateSamplePdf(): Promise<Uint8Array> {
@@ -1196,6 +1534,66 @@ class WebPdfEngine implements IPdfEngine {
       drawWrappedText(p6, desc, margin + 14, y - 32, W - margin * 2 - 28, 9.5, 13, sans, ink);
       y -= 68;
     }
+
+    // Real Interactive AcroForm Sign-Off Block on Page 6 (for PdfCraft Fill & Sign / Sanitize testing)
+    const formBoxY = Math.max(76, y - 110);
+    p6.drawRectangle({
+      x: margin,
+      y: formBoxY,
+      width: W - margin * 2,
+      height: 104,
+      color: rgb(0.985, 0.985, 0.975),
+      borderColor: accent,
+      borderWidth: 0.9,
+    });
+    p6.drawText('Document Sign-Off (Interactive AcroForm Demo)', {
+      x: margin + 14,
+      y: formBoxY + 84,
+      size: 10,
+      font: sansBold,
+      color: accent,
+    });
+    p6.drawText('Reviewer Name:', {
+      x: margin + 14,
+      y: formBoxY + 54,
+      size: 9,
+      font: sans,
+      color: ink,
+    });
+    p6.drawText('Architecture Approved:', {
+      x: margin + 14,
+      y: formBoxY + 22,
+      size: 9,
+      font: sans,
+      color: ink,
+    });
+
+    const acroForm = doc.getForm();
+    const reviewerField = acroForm.createTextField('ReviewerName');
+    reviewerField.setText('Folio Reviewer');
+    reviewerField.addToPage(p6, {
+      x: margin + 110,
+      y: formBoxY + 46,
+      width: 220,
+      height: 22,
+      borderColor: rule,
+      backgroundColor: rgb(1, 1, 1),
+    });
+
+    const approvedBox = acroForm.createCheckBox('ArchitectureApproved');
+    approvedBox.check();
+    approvedBox.addToPage(p6, {
+      x: margin + 135,
+      y: formBoxY + 18,
+      width: 15,
+      height: 15,
+      borderColor: accent,
+      backgroundColor: rgb(1, 1, 1),
+    });
+
+    doc.setSubject('Decoupled Local-First PDF + Markdown Workbench');
+    doc.setKeywords(['Folio', 'PdfCraft', 'Winc', 'MuPDF', 'Tauri']);
+    doc.setCreator('Folio Workbench');
 
     // Embed real spec-compliant PDF /Outlines bookmark hierarchy for native TOC inspection
     embedSamplePdfOutlines(doc, [

@@ -6,6 +6,7 @@ export interface OpenedFileResult {
   markdownContent?: string;
   pdfBytes?: Uint8Array;
   rawBytes?: Uint8Array;
+  mimeType?: string;
   textContent?: string;
   fileHandle?: FileSystemFileHandle;
   nativePath?: string;
@@ -27,7 +28,34 @@ export const ALL_SUPPORTED_KINDS: FileKind[] = [
   'docx',
   'pptx',
   'csv',
+  'code',
+  'svg',
+  'image',
 ];
+
+const CODE_EXTENSIONS = [
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.rs',
+  '.py',
+  '.json',
+  '.toml',
+  '.yaml',
+  '.yml',
+  '.css',
+  '.html',
+  '.xml',
+  '.sh',
+  '.sql',
+  '.go',
+  '.c',
+  '.cpp',
+  '.h',
+];
+
+const IMAGE_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'];
 
 /**
  * Decoupled File Service contract.
@@ -80,7 +108,19 @@ export function detectFileKind(name: string): FileKind | null {
   if (lower.endsWith('.docx')) return 'docx';
   if (lower.endsWith('.pptx')) return 'pptx';
   if (lower.endsWith('.csv') || lower.endsWith('.tsv')) return 'csv';
+  if (lower.endsWith('.svg')) return 'svg';
+  if (IMAGE_EXTENSIONS.some((ext) => lower.endsWith(ext))) return 'image';
+  if (CODE_EXTENSIONS.some((ext) => lower.endsWith(ext))) return 'code';
   return null;
+}
+
+function guessImageMime(name: string): string {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
+  if (lower.endsWith('.bmp')) return 'image/bmp';
+  return 'image/jpeg';
 }
 
 async function readFileObject(
@@ -100,12 +140,13 @@ async function readFileObject(
     };
   }
 
-  if (kind === 'epub' || kind === 'docx' || kind === 'pptx') {
+  if (kind === 'epub' || kind === 'docx' || kind === 'pptx' || kind === 'image') {
     const buffer = await file.arrayBuffer();
     return {
       name: file.name,
       kind,
       rawBytes: new Uint8Array(buffer),
+      mimeType: kind === 'image' ? file.type || guessImageMime(file.name) : undefined,
       fileHandle,
     };
   }
@@ -148,6 +189,9 @@ function buildExtensionsForAccept(accept: FileKind[]): string[] {
     );
   }
   if (accept.includes('csv')) exts.push('.csv', '.tsv', 'text/csv');
+  if (accept.includes('svg')) exts.push('.svg', 'image/svg+xml');
+  if (accept.includes('image')) exts.push(...IMAGE_EXTENSIONS, 'image/*');
+  if (accept.includes('code')) exts.push(...CODE_EXTENSIONS);
   return exts;
 }
 
@@ -198,12 +242,15 @@ class WebFileService implements IFileService {
           ] = ['.pptx'];
         }
         if (accept.includes('csv')) acceptMap['text/csv'] = ['.csv', '.tsv'];
+        if (accept.includes('svg')) acceptMap['image/svg+xml'] = ['.svg'];
+        if (accept.includes('image')) acceptMap['image/*'] = IMAGE_EXTENSIONS;
+        if (accept.includes('code')) acceptMap['text/x-source'] = CODE_EXTENSIONS;
 
         const handles = await window.showOpenFilePicker({
           multiple: true,
           types: [
             {
-              description: 'Documents (PDF, Markdown, EPUB, DOCX, PPTX, CSV, TXT, FB2)',
+              description: 'Documents, Code & Media (PDF, MD, EPUB, Office, Code, SVG, Images)',
               accept: acceptMap,
             },
           ],
